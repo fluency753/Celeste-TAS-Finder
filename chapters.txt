@@ -1,0 +1,32 @@
+# 名字  官方稿子  起点快照  从第几行接（Read、Repeat 摊开以后的行号）  地图  面
+# 5A、5B、7B 中间有一段要重新载入，分成几段搜
+1A   1A.tas  1A             8     Celeste/1-ForsakenCity    A
+1B   1B.tas  1B             8     Celeste/1-ForsakenCity    B
+1C   1C.tas  1C             6     Celeste/1-ForsakenCity    C
+2A   2A.tas  2A             8     Celeste/2-OldSite         A
+2B   2B.tas  2B             8     Celeste/2-OldSite         B
+2C   2C.tas  2C             6     Celeste/2-OldSite         C
+3A   3A.tas  3A             17    Celeste/3-CelestialResort A
+3B   3B.tas  3B             11    Celeste/3-CelestialResort B
+3C   3C.tas  3C             6     Celeste/3-CelestialResort C
+4A   4A.tas  4A             81    Celeste/4-GoldenRidge     A
+4B   4B.tas  4B             8     Celeste/4-GoldenRidge     B
+4C   4C.tas  4C             6     Celeste/4-GoldenRidge     C
+5Aa  5A.tas  5A_ab          17    Celeste/5-MirrorTemple    A
+5Ab  5A.tas  5A_c01         551   Celeste/5-MirrorTemple    A
+5Ac  5A.tas  5A_d00         880   Celeste/5-MirrorTemple    A
+5Ad  5A.tas  5A_e00         1105  Celeste/5-MirrorTemple    A
+5Ba  5B.tas  5B_front       11    Celeste/5-MirrorTemple    B
+5Bb  5B.tas  5B_back        480   Celeste/5-MirrorTemple    B
+5C   5C.tas  5C             6     Celeste/5-MirrorTemple    C
+6A   6A.tas  6A             67    Celeste/6-Reflection      A
+6B   6B.tas  6B             12    Celeste/6-Reflection      B
+6C   6C.tas  6C             6     Celeste/6-Reflection      C
+7A   7A.tas  7A             27    Celeste/7-Summit          A
+7Ba  7B.tas  7B_front       29    Celeste/7-Summit          B
+7Bb  7B.tas  7B_back        771   Celeste/7-Summit          B
+7C   7C.tas  7C             6     Celeste/7-Summit          C
+8A   8A.tas  8A             80    Celeste/9-Core            A
+8B   8B.tas  8B             9     Celeste/9-Core            B
+8C   8C.tas  8C             7     Celeste/9-Core            C
+9    9.tas   9_after_intro  105   Celeste/LostLevels        A

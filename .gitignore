@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+/data/
+/work/
+/out/
+/cpp/fp
+# 模拟器、地图、快照、按键稿都不进仓库
+/sim/
+*.bin
+*.map
+*.state
+*.tas
