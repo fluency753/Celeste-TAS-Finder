@@ -1,10 +1,10 @@
 """轻量模型自己不会算的东西，从人类那一遍真模拟器里读来：首领每帧在哪、会动的灰尘球和刀片每帧在哪、慢动作时每帧多长。
 这些只跟时间走，不跟人走（首领是“上一次碰它之后”才算数）。每章第一次用时跑一遍，存在 work/ext/。"""
 
-import os, pickle, bisect, struct, fcntl, time, tempfile
+import os, pickle, bisect, struct, fcntl, time, tempfile, math
 from clk import runsec
 from core import *
-import held
+import held, seek, cas
 
 XD = os.environ.get('EXTD', WORK + '/ext')
 MOV = [
@@ -42,7 +42,7 @@ XS = [
 
 
 def load(ch, st, H, tol, tag=None):
-    p = f'{XD}/v2_{tag or ch}_{hashlib.sha1(chr(10).join(H).encode()).hexdigest()[:8]}.pkl'
+    p = f'{XD}/v4_{tag or ch}_{hashlib.sha1(chr(10).join(H).encode()).hexdigest()[:8]}.pkl'
     if os.path.exists(p):
         return pickle.load(open(p, 'rb'))
     lk9 = turn(p)  # 函数返回时自动放开
@@ -53,130 +53,181 @@ def load(ch, st, H, tol, tag=None):
             dict(
                 req(H, ch),
                 stop_on_death=not tol,
-                track_fields=held.fields(
+                track_fields=cas.fields(
                     ch,
-                    dict(
-                        {
-                            'Player': [
-                                'Scene.TimeActive',
-                                'Scene.Wind',
-                                'StrawberryCollectResetTimer',
-                                'playFootstepOnLand',
-                                'StateMachine.State',
-                                'Speed.X',
-                            ]
-                            + (
-                                ['Scene.Camera.Left', 'Scene.Camera.Top', 'Scene.CameraLockMode']
-                                if ch[0] == '6'
-                                else (
-                                    ['Inventory.NoRefills', 'Scene.CoreMode']
-                                    if ch[0] in '89'
-                                    else ['Inventory.DreamDash'] if ch[0] == '2' else []
-                                )
-                            )
-                            + ['actualDepth'],
-                            'DashBlock': ['Collidable'],
-                            **({'Snowball': ['Collidable']} if ch[0] in '479' else {}),
-                            'Refill': ['Collidable', 'respawnTimer'],
-                            'FlyFeather': ['Collidable', 'respawnTimer'],
-                            'WindController': ['targetSpeed', 'actualDepth'],
-                            **(
-                                {'FireBall': ['percent', 'index', 'amount', 'broken', 'speedMult', 'actualDepth']}
-                                if ch[0] == '8'
-                                else {}
-                            ),
-                            **(
+                    seek.fields(
+                        ch,
+                        held.fields(
+                            ch,
+                            dict(
                                 {
-                                    'FallingBlock': ['movementCounter', 'Collidable', 'finalBoss'],
-                                    'FinalBossMovingBlock': ['movementCounter', 'Collidable'],
-                                }
-                                if ch[0] == '6'
-                                else {}
-                            ),
-                            **(
-                                {
-                                    'Seeker': ['Collidable', 'State.State', 'Speed', 'movementCounter'],
-                                    'TouchSwitch': ['Switch.Activated'],
-                                }
-                                if ch[0] == '5'
-                                else {}
-                            ),
-                            **(
-                                {
-                                    'Puffer': [
-                                        'Collidable',
-                                        'state',
-                                        'movementCounter',
-                                        'lastSpeedPosition',
-                                        'hitSpeed',
-                                        'cannotHitTimer',
-                                        'cantExplodeTimer',
-                                        'goneTimer',
-                                        'startPosition',
-                                        'anchorPosition',
-                                        'idleSine.Counter',
-                                        'idleSine.counter',
+                                    'Player': [
+                                        'Scene.TimeActive',
+                                        'Scene.Wind',
+                                        'StrawberryCollectResetTimer',
+                                        'playFootstepOnLand',
+                                        'StateMachine.State',
+                                        'Speed.X',
                                     ]
-                                }
-                                if ch[0] == '9'
-                                else {}
+                                    + (
+                                        ['Scene.Camera.Left', 'Scene.Camera.Top', 'Scene.CameraLockMode']
+                                        if ch[0] == '6'
+                                        else (
+                                            ['Inventory.NoRefills', 'Scene.CoreMode']
+                                            if ch[0] in '89'
+                                            else ['Inventory.DreamDash'] if ch[0] == '2' else []
+                                        )
+                                    )
+                                    + ['actualDepth'],
+                                    'DashBlock': ['Collidable'],
+                                    **({'Snowball': ['Collidable']} if ch[0] in '479' else {}),
+                                    'Refill': ['Collidable', 'respawnTimer'],
+                                    'FlyFeather': ['Collidable', 'respawnTimer'],
+                                    'WindController': ['targetSpeed', 'actualDepth'],
+                                    **(
+                                        {
+                                            'FireBall': [
+                                                'percent',
+                                                'index',
+                                                'amount',
+                                                'broken',
+                                                'speedMult',
+                                                'actualDepth',
+                                            ]
+                                        }
+                                        if ch[0] == '8'
+                                        else {}
+                                    ),
+                                    **(
+                                        {
+                                            'FallingBlock': ['movementCounter', 'Collidable', 'finalBoss'],
+                                            'FinalBossMovingBlock': ['movementCounter', 'Collidable'],
+                                            'FinalBossBeam': ['angle', 'followTimer', 'activeTimer'],
+                                            'FinalBossShot': [
+                                                'anchor',
+                                                'speed',
+                                                'appearTimer',
+                                                'cantKillTimer',
+                                                'sineMult',
+                                                'sine.Counter',
+                                            ],
+                                        }
+                                        if ch[0] == '6'
+                                        else {}
+                                    ),
+                                    **(
+                                        {
+                                            'Seeker': ['Collidable', 'State.State', 'Speed', 'movementCounter'],
+                                            'TouchSwitch': ['Switch.Activated'],
+                                        }
+                                        if ch[0] == '5'
+                                        else {}
+                                    ),
+                                    **(
+                                        {
+                                            'Puffer': [
+                                                'Collidable',
+                                                'state',
+                                                'movementCounter',
+                                                'lastSpeedPosition',
+                                                'hitSpeed',
+                                                'cannotHitTimer',
+                                                'cantExplodeTimer',
+                                                'goneTimer',
+                                                'startPosition',
+                                                'anchorPosition',
+                                                'idleSine.Counter',
+                                                'idleSine.counter',
+                                            ]
+                                        }
+                                        if ch[0] == '9'
+                                        else {}
+                                    ),
+                                    'MovingPlatform': ['movementCounter', 'addY', 'sinkTimer', 'start'],
+                                    'FinalBoss': ['Collidable']
+                                    + (
+                                        [
+                                            'avoidPos',
+                                            'floatSine.Value',
+                                            'floatSine.ValueOverTwo',
+                                            'Sprite.Position',
+                                            'facing',
+                                            'scaleWiggler.Counter',
+                                            'patternIndex',
+                                        ]
+                                        if ch[0] == '6'
+                                        else []
+                                    ),
+                                    'BadelineBoost': ['Collidable'],
+                                },
+                                **{k: ['Collidable'] for k in MOV},
+                                **{'Bumper': ['Collidable', 'actualDepth']},
+                                **{
+                                    k: ['Collidable', 'movementCounter', 'Width', 'Height', 'Type', 'Depth'] for k in XS
+                                },
+                                **(
+                                    {
+                                        'HeartGemDoor': ['actualDepth'],
+                                        'Solid': ['Collidable', 'movementCounter', 'Width', 'Height', 'Type', 'Depth'],
+                                    }
+                                    if ch[0] in '89'
+                                    else {}
+                                ),
+                                **(
+                                    {
+                                        'DreamBlock': [
+                                            'Collidable',
+                                            'movementCounter',
+                                            'Width',
+                                            'Height',
+                                            'Type',
+                                            'Depth',
+                                        ]
+                                    }
+                                    if ch[0] in '27'
+                                    else {}
+                                ),
+                                **(
+                                    {
+                                        'AngryOshiro': [
+                                            'Collidable',
+                                            'state.State',
+                                            'Collider.Position',
+                                            'Sprite.CurrentAnimationID',
+                                        ],
+                                        'Spring': ['Collidable'],
+                                        'Spikes': ['Collidable'],
+                                    }
+                                    if ch[0] == '3'
+                                    else {}
+                                ),
+                                **(
+                                    {
+                                        'TheoCrystal': [
+                                            'Speed',
+                                            'Hold.Holder',
+                                            'Hold.cannotHoldTimer',
+                                            'noGravityTimer',
+                                            'movementCounter',
+                                            'prevLiftSpeed',
+                                            'LiftSpeed',
+                                            'liftSpeedTimer',
+                                            'Hold.gravityTimer',
+                                            'OnPedestal',
+                                        ]
+                                    }
+                                    if ch[0] == '5'
+                                    else {}
+                                ),
                             ),
-                            'MovingPlatform': ['movementCounter', 'addY', 'sinkTimer', 'start'],
-                            'FinalBoss': ['Collidable'],
-                            'BadelineBoost': ['Collidable'],
-                        },
-                        **{k: ['Collidable'] for k in MOV},
-                        **{'Bumper': ['Collidable', 'actualDepth']},
-                        **{k: ['Collidable', 'movementCounter', 'Width', 'Height', 'Type', 'Depth'] for k in XS},
-                        **(
-                            {
-                                'HeartGemDoor': ['actualDepth'],
-                                'Solid': ['Collidable', 'movementCounter', 'Width', 'Height', 'Type', 'Depth'],
-                            }
-                            if ch[0] in '89'
-                            else {}
-                        ),
-                        **(
-                            {'DreamBlock': ['Collidable', 'movementCounter', 'Width', 'Height', 'Type', 'Depth']}
-                            if ch[0] in '27'
-                            else {}
-                        ),
-                        **(
-                            {
-                                'AngryOshiro': [
-                                    'Collidable',
-                                    'state.State',
-                                    'Collider.Position',
-                                    'Sprite.CurrentAnimationID',
-                                ],
-                                'Spring': ['Collidable'],
-                                'Spikes': ['Collidable'],
-                            }
-                            if ch[0] == '3'
-                            else {}
-                        ),
-                        **(
-                            {
-                                'TheoCrystal': [
-                                    'Speed',
-                                    'Hold.Holder',
-                                    'Hold.cannotHoldTimer',
-                                    'noGravityTimer',
-                                    'movementCounter',
-                                    'prevLiftSpeed',
-                                    'LiftSpeed',
-                                    'liftSpeedTimer',
-                                    'Hold.gravityTimer',
-                                ]
-                            }
-                            if ch[0] == '5'
-                            else {}
                         ),
                     ),
                 ),
             )
         )
-    own = held.take(ch, r)
+    own = seek.take(ch, r)
+    own.update(held.take(ch, r))
+    own.update(cas.take(ch, r))
     hd = {v[0][1]: v[0][3] for k, v in (r.get('tracked') or {}).items() if '.HeartGemDoor' in k and v}
     pz = {
         q[0]: q[-1]
@@ -218,9 +269,13 @@ def load(ch, st, H, tol, tag=None):
         xy={},
         ord={},
         hot={},
+        bo={},
+        bm={},
+        sh={},
         tm=r['times'],
     )
     X.update(own)
+    X['pd'] = {i - f0: v for i, v in pz.items()}
     for k, v in (r.get('tracked') or {}).items():
         t = re.split('[@$~]', k.split('.')[-1])[0]
         if t == 'TouchSwitch':  # 不是人碰亮的开关（追踪怪、西奥、爆炸）：记下哪一帧亮的
@@ -321,9 +376,21 @@ def load(ch, st, H, tol, tag=None):
                     q[4] or 0,
                     q[5] or 0,
                 )
-            elif t == 'FinalBoss':
+            elif t == 'FinalBoss':  # 换房时两间的首领都在：算老的那个
                 i in X['boss'] or X['bk'].update({i: k})
-                X['boss'].setdefault(i, (q[1], q[2], bool(q[3])))  # 换房时两间的首领都在：算老的那个
+                X['boss'].setdefault(i, (q[1], q[2], bool(q[3])))
+                if len(q) > 4:
+                    X['bo'].setdefault(
+                        i, (*q[4], q[5], q[6], *(q[7] or (0, 0)), q[8] or -1, q[9] or 0, q[10])
+                    )  # 躲人的偏移、上下摆动、精灵在哪、朝向、抖动、花样
+            elif t == 'FinalBossBeam':
+                X['bm'][i] = (
+                    k,
+                    2 if q[4] > 0 else 3 if q[5] > 0.1199 else 4 if q[5] > 0 else 0,
+                    q[3],
+                )  # 激光：2 跟着人转 3 锁死 4 有伤害
+            elif t == 'FinalBossShot':
+                X['sh'].setdefault(k, {})[i] = (*q[3], *q[4], *q[5:9])
             elif t == 'DashBlock' and q[3]:
                 z = X['db'].setdefault(k, [q[1], q[2], i, i])
                 z[3] = i
@@ -346,6 +413,8 @@ def load(ch, st, H, tol, tag=None):
                 X['bb'].setdefault(i, (q[1], q[2], bool(q[3])))
                 X['bk'].setdefault(i, k)
             elif t == 'TheoCrystal':
+                if q[12]:
+                    continue  # 还嵌在石台上的，碰不到也拿不了
                 z = (
                     [1 if q[4] else 0, q[1], q[2]]
                     + list(q[3] or [0, 0])
@@ -724,6 +793,114 @@ def bhits(X, al, far=60):
     return o
 
 
+def fight(X, al, fu, r, a0, B=56):
+    """首领的激光和子弹（只跟首领到位多久有关的那部分）。r：每行 [激光走到哪一步, 要紧不要紧, 首领上下摆动 x, y, 子弹们]；a、e：窗口起点、进房那一刻的 [躲人偏移 x, y, 激光方向 x, y（正好起手那一帧由模型自己算）, 精灵在哪 x, y, 上一帧精灵在哪 x, y, 朝向, 转身后几帧, 每颗子弹 [哪一格, 出手点离首领多远 x, y, 方向 x, y]]
+    激光：1 起手 2 跟着人转 3 锁死 4 有伤害。子弹（四格轮着用）：[哪一格, 1 对准人出手 2 同上一颗 3 还贴着首领 4 定下出手点 5 飞出来还打不死人 6 打得死, 飞了多远, 偏了多少, 要紧不要紧]"""
+    M, O, C, n = X.get('bm', {}), X.get('bo', {}), X['boss'], len(fu)
+    L = [M.get(i) for i in fu]
+    ph = [z[1] if z else 0 for z in L]
+    on = [bool(C.get(i) and C[i][2]) for i in fu]
+    o = [O.get(i) or (0,) * 6 + (-1, 0, 0) for i in fu]
+    dt = [f32(0.0166667) * z for z in r]
+    H = [X['xy'].get(i) or (1e9, 1e9) for i in fu]
+    nr = [0] * n
+    t = 0
+    near = lambda t, d: min((d(H[q][0], H[q][1] - 5.5) for q in range(t, min(n, t + 4))), default=1e9)
+    while t < n:
+        k = t + 1
+        if L[t]:
+            while k < n and L[k] and L[k][0] == L[t][0]:
+                k += 1
+            A = [q for q in range(t, k) if ph[q] == 4]
+            if not A:
+                ph[t:k] = [0] * (k - t)  # 人类那一遍还没射出来就碰到首领了：早到的更碰不上，不算
+            else:
+                if t:
+                    ph[t - 1] = 1
+
+                def d(q):
+                    ox, oy = C[fu[q]][0] + o[q][4], C[fu[q]][1] - 20 + o[q][5]
+                    u, v = math.cos(L[q][2]), math.sin(L[q][2])
+                    return lambda x, y: abs((y - oy) * u - (x - ox) * v) if (x - ox) * u + (y - oy) * v > -B else 1e9
+
+                if min(near(q, d(q)) for q in A) < B:
+                    nr[max(0, t - 1) : A[-1] + 1] = [1] * (A[-1] + 1 - max(0, t - 1))
+        t = k
+    R = [[] for _ in fu]
+    Z = []
+    pc = (-99, 0)
+    for k, v in enumerate(sorted((v for v in X.get('sh', {}).values()), key=lambda v: min(v))):
+        T9 = [t for t in range(n) if fu[t] in v]
+        if not T9:
+            continue
+        t1 = T9[0]
+        ax, ay, vx, vy, ap, ca, mu, ct = v[fu[t1]]
+        u, w = vx / 100, vy / 100
+        k4 = len(Z) % 4
+        new = ap > 0.083 and t1 > 0
+        cp = o[t1][8] in (3, 4, 5) and t1 - pc[0] < 13 and not pc[1]
+        pc = (t1, cp)
+        D = 0.0
+        E = {}
+        m0 = mu if mu >= 1 or t1 == 0 else max(0.0, mu - 2 * dt[t1 - 1])
+        E[t1] = (
+            (3, 0.0, 0.0) if ap > 0 else (4, 0.0, 0.0) if mu == 0 else (5 if ca > 0 else 6, 0.0, m0 * math.sin(ct) * 3)
+        )
+        for t in range(t1 + 1, n):
+            if not on[t] or t > t1 + 240 or (t > T9[-1] + 12 and E[T9[-1]][0] == 6):
+                break  # 首领被碰到子弹就没了；出了画面的也没了
+            q = dt[t - 1]
+            ct += 6.2831854820251465 * 1.4 * q
+            if ap > 0:
+                ap -= q
+                E[t] = (3 if ap > 0 else 4, 0.0, 0.0)
+                continue
+            if ca > 0:
+                ca -= q
+            D += 100 * q
+            E[t] = (5 if ca > 0 else 6, D, mu * math.sin(ct) * 3)
+            mu = min(1.0, mu + 2 * q)
+        Y = [t for t in T9 if t in E and E[t][0] >= 4]
+        tl = Y[-1] if Y else None
+        c = C[fu[t1]]
+        g = 0
+        if Y and E[tl][1] > 9:
+            u, w = [
+                (v[fu[tl]][q] - v[fu[Y[0]]][q]) / (E[tl][1] - E[Y[0]][1]) for q in (0, 1)
+            ]  # 坐标大，每帧加上去的零头会被舍掉一点：用实际走出来的方向
+        a = (0.0, 0.0) if tl is None else tuple(v[fu[tl]][q] - (u, w)[q] * E[tl][1] - c[q] for q in (0, 1))
+        for z in range(max(0, t1 - new), n):
+            R[z] = [y for y in R[z] if y[0] != k4]
+        for t in sorted(E, reverse=True):
+            s, D, y = E[t]
+            x9, y9 = c[0] + a[0] + u * D - w * y, c[1] + a[1] + w * D + u * y
+            g = g or (tl is not None and s > 3 and near(t, lambda x, y: max(abs(x - x9), abs(y - y9))) < B)
+            R[t].append([k4, s, D, y, int(g)])
+        if new:
+            R[t1 - 1].append([k4, 2 if cp else 1, 0.0, 0.0, int(g)])
+        Z.append((k4, set(E) | ({t1 - 1} if new else set()), [k4, *a, u, w]))
+    if 4 not in ph and not Z:
+        return None
+
+    def st(r):
+        z = o[r]
+        return [
+            *z[:2],
+            *((math.cos(L[r][2]), math.sin(L[r][2])) if ph[r] > 1 else (0, 0)),
+            *z[4:6],
+            *o[max(0, r - 1)][4:6],
+            z[6],
+            min(99, round((1 - z[7]) * 36)) if z[7] > 0 else 99,
+            [q for k4, E, q in Z if r in E and any(y[0] == k4 for y in R[r])],
+        ]
+
+    return dict(
+        r=[[p, g, f32(z[2] * 3), f32(z[3] * 4), [y for q in s for y in q]] for p, g, z, s in zip(ph, nr, o, R)],
+        a=st(a0),
+        e=st(0),
+    )
+
+
 def dbs(X, i):
     return [[z[0], z[1]] for z in X.get('db', {}).values() if z[2] <= i <= z[3]]
 
@@ -769,6 +946,9 @@ def extra(X, idx, J, path, pr=()):
         J['boss'] = [[z[0], z[1], 1 if z[2] else 0] if z else [0, 0, 0] for z in b]
     if any(b):
         J['bh'] = bhits(X, al)
+    b = fight(X, al, fu, r, len(pr)) if any(b) else None
+    if b:
+        J['bf'] = b
     m = [X['bump'].get(i, []) for i in fu]
     if any(m):
         with open(path + 'b', 'w') as f:
@@ -810,6 +990,8 @@ def extra(X, idx, J, path, pr=()):
     if th:
         J['tha'] = th
     held.extra(X, idx, J, path, pr)
+    seek.extra(X, idx, J, path, pr)
+    cas.extra(X, idx, J, path, pr)
     return J
 
 
@@ -841,6 +1023,7 @@ SPF = {
     'Killbox': ['Width', 'Collidable'],
     'FinalBoss': ['CameraYPastMax'],
     'BadelineBoost': ['Collidable'],
+    'Seeker': ['Collidable'],
 }
 PMODE = dict(
     NoEffect=0, HorizontalCenter=1, VerticalCenter=2, TopToBottom=3, BottomToTop=4, LeftToRight=5, RightToLeft=6
@@ -881,7 +1064,7 @@ class turn:
 def spload(ch, st, H, e, ih, tol, tag=None, step=250):
     """一间房里的圆刺：每颗的节拍 offset、每帧看不看得见、能不能碰；每帧的镜头；镜头触发器。只跑这一间，存在 ext 目录。b：第一行对应的帧下标。
     分成一截一截录，每截从检查点接着放：一千多颗刺的房间一口气录要 2.5 GB"""
-    p = f'{XD}/s2_{tag or ch}_{e}_{hashlib.sha1(chr(10).join(H[:ih + 1]).encode()).hexdigest()[:10]}.pkl'
+    p = f'{XD}/s3_{tag or ch}_{e}_{hashlib.sha1(chr(10).join(H[:ih + 1]).encode()).hexdigest()[:10]}.pkl'
     if os.path.exists(p):
         return pickle.load(open(p, 'rb'))
     with turn(p):
@@ -895,6 +1078,7 @@ def spload(ch, st, H, e, ih, tol, tag=None, step=250):
         KK = {}
         lk = None
         c = b
+        sk = False
         with tempfile.TemporaryDirectory(dir='/tmp') as d:
             while c <= ih:
                 h = min(ih + 1, c + step)
@@ -922,6 +1106,8 @@ def spload(ch, st, H, e, ih, tol, tag=None, step=250):
                             mv = mv or q[1] != x or q[2] != y
                         z[6] = v[-1][0] + o9
                         z[7] = mv
+                    elif t == 'Seeker':
+                        sk = True
                     elif t == 'Player':
                         for q in v:
                             O['cam'][q[0] + o9] = tuple(q[3:11])
@@ -965,8 +1151,8 @@ def spload(ch, st, H, e, ih, tol, tag=None, step=250):
                         O['lk']['p'].update({q[0] + o9: (q[1], q[2]) for q in v})
                 O['n'] = c - b + len(fr)
                 del r, T9
-                if c == b and not SS:
-                    break  # 这间没有圆刺，后面不用录了
+                if c == b and not SS and not sk:
+                    break  # 这间没有圆刺也没有追踪怪，后面不用录了
                 if len(fr) != h - c:
                     break  # 少了是停在半路，多了是吃心以后自己放完了过场
                 c = h
@@ -1001,7 +1187,8 @@ def spload(ch, st, H, e, ih, tol, tag=None, step=250):
 def sprow(X, idx, J, a, B=18.0, cap=128, every=False, lead=3):
     """往窗口里加圆刺的真时刻表。挑哪几颗：人类路线前后几帧、旁边够得着，而且人走到之前十来帧还没一直生效的；别的照旧当一直有效。every：全要（对拍用）"""
     SP = X.get('sp')
-    if not SP or not SP['s']:
+    sk = 'sk9' in J  # 有追踪怪的房间：没有要紧的圆刺也要算镜头
+    if not SP or not (SP['s'] or sk and SP['n']):
         return
     import numpy as np
 
@@ -1015,8 +1202,8 @@ def sprow(X, idx, J, a, B=18.0, cap=128, every=False, lead=3):
         return
     x = np.array([s[0] for s in S], dtype=float)
     y = np.array([s[1] for s in S], dtype=float)
-    V = np.array([np.frombuffer(s[3], np.uint8) for s in S])[:, ii]
-    C = np.array([np.frombuffer(s[4], np.uint8) for s in S])[:, ii]
+    V = np.array([np.frombuffer(s[3], np.uint8) for s in S]).reshape(len(S), -1)[:, ii] if S else np.zeros((0, n + 1))
+    C = np.array([np.frombuffer(s[4], np.uint8) for s in S]).reshape(len(S), -1)[:, ii] if S else V
 
     def band(v):
         q = np.maximum(1.5, np.abs(v) / 60)
@@ -1051,7 +1238,7 @@ def sprow(X, idx, J, a, B=18.0, cap=128, every=False, lead=3):
         if on and not every and not (sl < 20 and tv > max(0, int(t0[k]) - 30)):
             continue
         L.append((0 if not on else 1, k, max(0, int(t0[k]) - 6), hi, max(0, tv - 40), gone))
-    if not L:
+    if not L and not sk:
         return
     L.sort()
     L = L[:cap]
@@ -1102,6 +1289,8 @@ def sprow(X, idx, J, a, B=18.0, cap=128, every=False, lead=3):
         tr=[q + [w[i0] if i0 >= 0 else 0] for q, w in SP['tr'] if near(q, i0 >= 0 and w[i0])],
         kb=[q + [w[i0] if i0 >= 0 else 0] for q, w in SP['kb']],
     )
+    if sk:
+        J['sp']['cam9'] = 1
     if J['sp']['lk'] and SP['lk']:
         p = SP['lk']['p']
         z = [p.get(i) for i in [int(ii[0])] * pad + [int(i) for i in ii] + [i - SP['b'] for i in fu]]

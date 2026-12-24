@@ -15,6 +15,8 @@
 #include <sstream>
 #include <algorithm>
 #include <array>
+#include <mutex>
+#include <unordered_map>
 #ifdef __AVX__
 #include <immintrin.h>
 #endif
@@ -55,6 +57,29 @@ struct Spr {
     bool use;
     int at = 0;
 };  // 0 floor 1 wallLeft 2 wallRight
+// 追踪怪自己算的那一份（规则在 seek.inc）：位置、零头、速度、上次见到人在哪、协程还等多久、各状态自己的计时；ph 协程走到第几步，fl 见 seek.inc，rn 挑过几次巡逻点，bc 弹跳框是哪一种。SKB：慢动作倍率、两个正弦、关卡时钟
+#define RARE9 __attribute__((noinline, cold))  // 只有少数房间用得到的：不许塞进每步都走的那段里，免得拖慢别的房间
+struct SkPath {
+    std::vector<std::pair<float, float>> p;
+    uint32_t id = 0;
+};
+struct SKN {
+    float rx, ry, vx, vy, lx, ly, wt, u;
+    const SkPath *pt;
+    int16_t x, y, pi;
+    int8_t st, ph;
+    uint8_t fl, rn, bc;
+};
+struct SKB {
+    float tr, c1, c2, ta;
+    SKN k[8];
+};
+// 节拍块（CassetteBlock）的钟：跟着真的一帧一帧走，冻结的那几帧也算（Celeste.Freeze 一次把冻的时长补上）。多冲一次，按计时它就早 3 帧翻
+struct CasS {
+    float bt = 0;
+    uint8_t bi = 0, ci = 0, fl = 0;
+    uint16_t on = 0, low = 0, lf = 0, o1 = 0, o2 = 0;
+};  // bt beatTimer；bi beatIndex；ci currentIndex；fl：1 还没更新过（头一次只建声音），2 钟比人物先更新；on 实不实；low 深度 10（人在它下面，比人物先更新）；lf 组长刚实、台速还没清；o1、o2 往下错开几像素（两位）
 struct World {
     // 整章一张实心格
     int gx0 = 0, gy0 = 0, gw = 0, gh = 0;
@@ -75,6 +100,7 @@ struct World {
     struct DB {
         R r;
         bool can;
+        bool ck = false;
     };
     std::vector<DB> dbk;
     struct ZM {
@@ -115,9 +141,23 @@ struct World {
     struct CM {
         int x, y, m;
     };
-    std::vector<CM>
-        cam;  // bh：人类碰首领的每一下（碰到、弹开在第几行，弹开的横速）；bsOff：起点是第几行（首领、慢动作、弹射、灰尘球各表都从进房那一刻起）
-              // 水、Kevin 块、首领每帧的位置（从人类那一遍读来）
+    std::vector<CM> cam;
+    struct SHR {
+        int8_t k, st;
+        bool nr;
+        float d, w;
+    };
+    std::vector<SHR> shT;
+    struct BM {
+        int8_t ph;
+        bool nr;
+        float sx, sy;
+        int a, b;
+    };
+    std::vector<BM> bmT;
+    bool bmOn =
+        false;  // bh：人类碰首领的每一下（碰到、弹开在第几行，弹开的横速）；bmT、shT：首领的激光、子弹每行走到哪一步（ext.fight）；bsOff：起点是第几行（首领、慢动作、弹射、灰尘球各表都从进房那一刻起）
+                // 水、Kevin 块、首领每帧的位置（从人类那一遍读来）
     int bOff = getenv("BOFF") ? atoi(getenv("BOFF")) : 0;
     bool fbPre = getenv("FBPOST") == nullptr;
     bool core = false;
@@ -127,6 +167,11 @@ struct World {
     };
     std::vector<Tg> tgs;
     std::vector<R> fireB, iceB;  // 核心章：火冰开关、火墙、冰块；地面不补冲刺，冰地面摩擦 0.3 倍
+    struct CbK {
+        R r;
+        int k;
+    };
+    std::vector<CbK> cbks;  // 抓不住的墙：0 隐形墙（蹬也不行）1 一直是冰的 2 冷的时候才是冰
     struct FB {
         std::vector<std::pair<float, float>> n;
         std::vector<float> len;
@@ -215,7 +260,7 @@ struct World {
     float wxAt(int t) const {
         float d = 1000.f * 0.0166667f * t;
         return w0 < wtx ? std::min(w0 + d, wtx) : std::max(w0 - d, wtx);
-    }                                               // 横风：目标与起点那一刻的风速（px/s 的 10 倍）
+    }  // 横风：目标与起点那一刻的风速（px/s 的 10 倍）
     bool windLate = getenv("WINDLATE") != nullptr;  // 换房后 WindController 可能排在 Player 之后（实测）
     float wind = 0;
     struct Cl {
@@ -248,6 +293,9 @@ struct World {
         int h = -1;
         bool pre = false;
     };  // ex、ey：这一帧动了多少；pre：比人物先更新，这一行已经是下一帧的样子
+    int trK = 0, trR = 0;
+    float trX = 0, trY = 0;
+    std::vector<int> trS;
     bool xsOn = false;
     struct OSH {
         float x, y, cx, cy;
@@ -264,7 +312,20 @@ struct World {
     std::vector<std::vector<TP>> tsT;
     int tsOff = 0;
     bool tsPre = false, noDD = false;
-    uint32_t tsDr = 0, tsYf = 0;  // 首领战里按时间走的实心块：每帧位置从人类那一遍读
+    uint32_t tsDr = 0, tsYf = 0;
+    struct CaB {
+        int8_t ix = 0, g = 0;
+        bool ld = false;
+    };
+    std::vector<CaB> cas;
+    size_t casB = 16;
+    int casN = 0, casM = 2;
+    float casT = 1;
+    CasS casA, casE;
+    size_t tsK() const {
+        return std::min(tsb.size(), casB);
+    }  // cas：节拍块（排在 tsb 末尾，从第 casB 块起）的编号、哪一组、是不是组长；casM 几种颜色，casT 快慢；casA、casE 窗口起点和进房时钟走到哪
+    // 首领战里按时间走的实心块：每帧位置从人类那一遍读
     struct SN {
         float x, y;
         int id;
@@ -306,6 +367,8 @@ struct World {
     struct DS {
         R r;
         int dx, dy;
+        int ord = 0;
+        bool all = false;
     };
     std::vector<DS> dsw;  // 冲刺开关：没按下时是实心，往里冲一下就缩进去
     struct CB {
@@ -322,7 +385,16 @@ struct World {
     struct G {
         float x, y, h;
         int type;
-    };  // 1 TouchSwitches 2 HoldingTheo
+        int ord = 0;
+    };  // 1 TouchSwitches 2 HoldingTheo 3 NearestSwitch 4 人过去就关 5 人和西奥都过去才关；ord：在房间实体表里排第几（谁先更新）
+    bool gtOn = false, skS = false, skPre = true;
+    int skN = 0;
+    SKB skE{}, skA{};
+    std::vector<std::vector<std::pair<float, float>>> skP;
+    std::vector<double> skR;
+    float mox = 0, moy = 0;
+    std::vector<std::pair<int, int>>
+        dbT;  // gtOn：门照规则算；skS：追踪怪照规则算（skPre：慢动作比人先更新；skE、skA 进房和窗口起点那一刻；skP 巡逻点；skR 随机数）；dbT 不自己算时，裂开的墙到第几行碎
     std::vector<G> gates;
     std::string room;
     int maxDash = getenv("MAXD") ? atoi(getenv("MAXD")) : 1;
@@ -341,11 +413,41 @@ struct World {
             b = gw - 1;
         if (d >= gh)
             d = gh - 1;
+        if (!g9.empty() && b - a < 3 && d - c < 3) {
+            static const uint16_t M[3][3] = {{1, 3, 7}, {9, 27, 63}, {73, 219, 511}};
+            return b >= a && d >= c && (g9[c * gw + a] & M[d - c][b - a]);
+        }  // 人那么大的一框最多碰到 3x3 格：查一次位图
+        if (!gI.empty()) {
+            if (b < a || d < c)
+                return false;
+            const int n = gw + 1;
+            return gI[(d + 1) * n + b + 1] - gI[c * n + b + 1] - gI[(d + 1) * n + a] + gI[c * n + a];
+        }
         for (int j = c; j <= d; j++)
             for (int i = a; i <= b; i++)
                 if (g[j * gw + i])
                     return true;
         return false;
+    }
+    std::vector<uint16_t> g9;
+    std::vector<uint32_t>
+        gI;  // g9：每格往右往下 3x3 格有没有砖，一格一位；gI：左上角起有几格砖（二维前缀和），大框四次相减就知道
+    void mkG9() {
+        gI.assign((size_t)(gw + 1) * (gh + 1), 0);
+        for (int j = 0; j < gh; j++)
+            for (int i = 0; i < gw; i++)
+                gI[(j + 1) * (gw + 1) + i + 1] =
+                    gI[j * (gw + 1) + i + 1] + gI[(j + 1) * (gw + 1) + i] - gI[j * (gw + 1) + i] + (g[j * gw + i] != 0);
+        g9.assign(g.size(), 0);
+        for (int j = 0; j < gh; j++)
+            for (int i = 0; i < gw; i++) {
+                int v = 0;
+                for (int q = 0; q < 3; q++)
+                    for (int p = 0; p < 3; p++)
+                        if (j + q < gh && i + p < gw && g[(j + q) * gw + i + p])
+                            v |= 1 << (q * 3 + p);
+                g9[j * gw + i] = (uint16_t)v;
+            }
     }
     // 浮空块分组（AddToGroupAndFindChildren）：挨着的同种砖、挨着的单向平台算一组；长在上面的弹簧和刺跟着走（at = 200 + 第几块）
     void fgMake() {
@@ -523,8 +625,23 @@ struct World {
                     for (int xx = r.a[0].n; xx < r.a[0].n + r.a[2].n; xx += 8)
                         put(xx, yy);
         extend(d);
+        mkG9();
         if (auto sp = M.get("space"))
             space = sp->b;
+        {
+            int L = 1 << 30, T = 1 << 30;
+            for (auto &r : d["rooms"].a) {
+                L = std::min<int>(L, num(r, "x", 0));
+                T = std::min<int>(T, num(r, "y", 0));
+            }
+            if (auto fl = d.get("filler"))
+                for (auto &r : fl->a) {
+                    L = std::min<int>(L, r.a[0].n / 8);
+                    T = std::min<int>(T, r.a[1].n / 8);
+                }
+            mox = (L - 64) / 8 * 8;
+            moy = (T - 64) / 8 * 8;
+        }  // 整张地图的左上角（SolidTiles 的原点）
         bl = mx;
         bt = my;
         br = mx + mw;
@@ -556,7 +673,9 @@ struct World {
                 wtx = 1200;
             w0 = wtx;
         }
+        int ord9 = 0;
         for (auto &e : M.get("entities")->a) {
+            ord9++;
             std::string t = e["type"].s;
             float x = num(e, "x", 0), y = num(e, "y", 0), w = num(e, "width", 8), h = num(e, "height", 8);
             auto at = [&](const char *k) -> const JV * {
@@ -659,10 +778,14 @@ struct World {
                 f.spd = 60.f / f.len.back() * f.mult;
                 fb.push_back(f);
             } else if (t == "wallBooster") {
-                bool l = false;
+                bool l = false, nc = false;
                 if (auto p = at("left"))
                     l = p->b;
-                wb.push_back({x + (l ? 0.f : 6.f), y, h, l ? -1 : 1});
+                if (auto p = at("notCoreMode"))
+                    nc = p->b;
+                if (!nc)
+                    wb.push_back({x + (l ? 0.f : 6.f), y, h, l ? -1 : 1});
+                cbks.push_back({{x + (l ? 0.f : 6.f), y, 2, h}, nc ? 1 : 2});
             } else if (t == "jumpThru")
                 jts.push_back({x, y, w, 5});
             else if (t == "cloud") {
@@ -703,9 +826,14 @@ struct World {
                 flo.push_back({{x, y, w, h}, -1, false, at("tiletype") ? at("tiletype")->s[0] : '3'});
             else if (fgOn && t == "starJumpBlock" && at("sinks") && at("sinks")->num() != 0)
                 flo.push_back({{x, y, w, h}, -1, false, 1});  // 星星块（StarJumpBlock）：只会踩着往下沉，每块自成一组
+            else if (gtOn && t == "templeCrackedBlock" && dbk.size() < 16)
+                dbk.push_back({{x, y, w, h}, false, true});
             else if (xsOn && (t == "crumbleWallOnRumble" || t == "lockBlock" || t == "templeCrackedBlock" ||
                               t == "floatySpaceBlock" || t == "starJumpBlock" || t == "cassetteBlockOn" ||
                               (t.size() > 6 && t.substr(t.size() - 6) == "Blocks"))) {
+            } else if (t == "invisibleBarrier" && !e.get("decal") && !(at("allowClimbing") && at("allowClimbing")->b)) {
+                cbks.push_back({{x, y, w, h}, 0});
+                solids.push_back({x, y, w, h});
             } else if (t == "invisibleBarrier" || t == "fallingBlock" ||
                        ((t == "finalBossMovingBlock" || t == "finalBossFallingBlock") && tsb.size() >= 8) ||
                        t == "dashBlock" || t == "zipMover" || t == "crumbleWallOnRumble" || t == "lockBlock" ||
@@ -725,9 +853,9 @@ struct World {
                     return p && p->b;
                 };
                 if (t == "dashSwitchH")
-                    dsw.push_back({{x, y, 8, 16}, b("leftSide") ? -1 : 1, 0});
+                    dsw.push_back({{x, y, 8, 16}, b("leftSide") ? -1 : 1, 0, ord9, b("allGates")});
                 else
-                    dsw.push_back({{x, y, 16, 8}, 0, b("ceiling") ? -1 : 1});
+                    dsw.push_back({{x, y, 16, 8}, 0, b("ceiling") ? -1 : 1, ord9, b("allGates")});
             } else if (t == "dreamBlock")
                 dreams.push_back({x, y, w, h});  // 果冻块：平时是实心，冲刺撞上就穿进去；会动的当不动处理
             else if (t == "spring" || t == "wallSpringLeft" || t == "wallSpringRight") {
@@ -754,10 +882,14 @@ struct World {
                 }
             } else if (t == "templeGate") {
                 std::string ty = at("type") ? at("type")->s : "";
-                if (ty == "TouchSwitches")
-                    gates.push_back({x, y, h, 1});
-                else if (ty == "HoldingTheo")
-                    gates.push_back({x, y, h, 2});
+                if (int k9 = ty == "TouchSwitches"                                          ? 1
+                             : ty == "HoldingTheo"                                          ? 2
+                             : !gtOn                                                        ? 0
+                             : ty == "CloseBehindPlayer" || ty == "CloseBehindPlayerAlways" ? 4
+                             : ty == "CloseBehindPlayerAndTheo"                             ? 5
+                                                                                            : 3;
+                    k9 && gates.size() < 10)
+                    gates.push_back({x, y, h, k9, ord9});
             }
         }
         fgMake();
@@ -803,7 +935,7 @@ struct World {
                 if (!k.dir && hit(k.r.x, k.r.y + 1, k.r.w, k.r.h, mps[i].x, mps[i].y, mps[i].w, mps[i].h))
                     k.at = 50 + (int)i;
             f(bbs, 40);
-        }                                                   // 长在轨道块、Kevin 块、换位块上的刺跟着走
+        }  // 长在轨道块、Kevin 块、换位块上的刺跟着走
         for (size_t q = 0, n = 0; q <= spin.size(); q++) {  // 长在会动的块上的圆刺：跟着走
             if (q == spin.size()) {
                 spin.resize(n);
@@ -988,12 +1120,14 @@ struct World {
     typedef std::array<uint64_t, SPW> SPB;
     struct SPX {
         int n = 0, pad = 0, lk = 0, nt = 0, nk = 1;
-        bool lke = false, mute = false;
+        bool lke = false, mute = false, on = false;
+        std::vector<float> tc, of;
         alignas(32) float x[SPW * 64], y[SPW * 64];
         std::vector<int16_t> ix, id;
         std::vector<SPB> m5, m25, al, rel,
             fut;  // 第 t 帧：哪几颗轮到 0.05 秒那一查、0.25 秒那一查（有慢动作时按“首领提前几帧被碰”分 16 份），还在不在，要紧不要紧，后面还要不要紧
         std::vector<float> K;
+        float K0 = 1.f - (float)std::pow((double)0.01f, (double)0.0166667f);
         std::vector<std::pair<float, float>> lkp;
         float mxo = 0, myo = 0;
         std::vector<SPT> tr;
@@ -1144,9 +1278,24 @@ struct S {
     uint64_t sqv[SPW] = {0}, sqc[SPW] = {0};
     float cmx = 0, cmy = 0, cofx = 0, cofy = 0, cax = 0, cay = 0, clpx = 0, clpy = 0, cuy = 0;
     uint32_t sqh = 0, ctr = 0;
-    uint8_t cig = 0, sqf = 0,
-            ckb = 0;  // 圆刺：看得见、能碰；镜头位置、偏移、锚点；去重用的摘要；在哪几个镜头触发器里；身边有几颗没生效
+    uint8_t
+        cig = 0,
+        sqf = 0, ckb = 0,
+        bmL =
+            0;  // 圆刺：看得见、能碰；镜头位置、偏移、锚点；去重用的摘要；在哪几个镜头触发器里；身边有几颗没生效；bmL 首领激光在不在（要紧的才算）
     // ---- 以下只有部分房间用得到：放在最后，复制时按房间需要截断（CP）
+    CasS cs;  // 节拍块
+    float bax = 0, bay = 0, bux = 0, buy = 0;
+    int16_t bqx = 0, bqy = 0;
+    struct SH {
+        int16_t x = 0, y = 0, dx = 0, dy = 0;
+    } sh[4];
+    int8_t bfc = -1;
+    uint8_t
+        bfw = 99,
+        shD = 0,
+        shL =
+            0;  // 首领躲人的偏移；激光的方向；精灵这一帧画在哪（×512，激光从那里射出来）；子弹：出手点离首领多远（×512）、方向（×32767）；首领朝向、转身后几帧；哪几颗已经散了、哪几颗还要紧
     struct GL {
         float x = 0, y = 0, rx = 0, ry = 0, vx = 0, vy = 0, cT = 0, gT = 0, nT = 0, fT = 0, px = 0, py = 0, cx = 0,
               cy = 0, lx = 0, ly = 0, lT = 0, bc = 0;
@@ -1183,7 +1332,10 @@ struct S {
         bool open = 0, lock = 0;
         float hw = 0.2f, dh = 4, dv = 0;
     } g[10];
-    World::PR pf[8];
+    union {
+        World::PR pf[8] = {};
+        SKB sk9;
+    };  // 河豚和追踪怪不会在同一间：共用一块地方
     float fbP[10] = {0}, fbM = 1;
     uint16_t fbB[10] = {0};
     struct CC {
@@ -1225,7 +1377,11 @@ struct S {
     FS &F(size_t i) { return i < 6 ? fl[i] : fx[i - 6]; }
     const FS &F(size_t i) const { return i < 6 ? fl[i] : fx[i - 6]; }
     static inline size_t CP = 1 << 30;
-    static inline uint32_t on = ~0u;  // on：这间房有哪几种机关（按位），算去重摘要时没有的不查
+    static inline uint32_t on = ~0u;
+    static inline int nsg = 0;
+    static inline size_t sg[32][2] =
+        {};  // on：这间房有哪几种机关（按位），算去重摘要时没有的不查；sg：这间房真用得到的几段 [起, 止)，存状态时只存这些
+    static inline bool SK = false;  // 这一间追踪怪自己算，pf 那一块存的是 sk9
     S() {}
     S(const S &o) { std::memcpy((void *)this, (const void *)&o, std::min(CP, sizeof(S))); }
     S &operator=(const S &o) {
@@ -1235,17 +1391,34 @@ struct S {
     }
 };
 inline void setCP(const World &W) {
-    size_t c = offsetof(S, gl);
-    auto up = [&](bool on, size_t end) {
-        if (on)
+    size_t c = W.casN ? offsetof(S, bax) : offsetof(S, cs), b0 = c;
+    bool all9 = false;
+    S::nsg = 0;
+    S::sg[S::nsg][0] = 0;
+    S::sg[S::nsg++][1] =
+        c;  // 每次 up 说的是一段：从上一次的止到这次的止。止还落在前一段里的（两种机关共用一块地方），就不分段，从头整条存到 CP
+    auto up = [&](bool on, size_t end, size_t from = 0) {
+        if (on) {
+            const size_t f = from ? from : b0;
             c = std::max(c, end);
-    };
+            if (end <= f)
+                all9 = true;
+            else {
+                S::sg[S::nsg][0] = f;
+                S::sg[S::nsg++][1] = end;
+            }
+        }
+        b0 = std::max(b0, end);
+    };  // from：和前一段共用一块地方的，自己从哪开始
+    up(W.bmOn, offsetof(S, gl));
     up(W.glN > 0, offsetof(S, fg));
     up(W.fgN > 0, offsetof(S, cl));
     up(!W.clouds.empty(), offsetof(S, z));
     up(!W.zips.empty(), offsetof(S, g));
     up(!W.gates.empty(), offsetof(S, pf));
     up(W.hasPf, offsetof(S, fbP));
+    S::SK = W.skN > 0;
+    up(W.skN > 0, offsetof(S, sk9) + offsetof(SKB, k) + W.skN * sizeof(SKN), offsetof(S, sk9));
     up(!W.fb.empty(), offsetof(S, cb));
     up(!W.crb.empty(), offsetof(S, k));
     up(!W.kev.empty(), offsetof(S, mp));
@@ -1256,23 +1429,340 @@ inline void setCP(const World &W) {
     up(!W.bbs.empty(), offsetof(S, fx));
     up(W.flb.size() > 6, sizeof(S));
     S::CP = c;
-    bool b[] = {W.fgN > 0,      !W.clouds.empty(), !W.kev.empty(), !W.zips.empty(), !W.snk.empty(), !W.mbs.empty(),
-                !W.bbs.empty(), !W.flb.empty(),    !W.mps.empty(), !W.crb.empty(),  !W.sbs.empty()};
+    if (all9) {
+        S::nsg = 1;
+        S::sg[0][1] = c;
+    }
+    bool b[] = {W.fgN > 0,      !W.clouds.empty(), !W.kev.empty(),  !W.zips.empty(), !W.snk.empty(),
+                !W.mbs.empty(), !W.bbs.empty(),    !W.flb.empty(),  !W.mps.empty(),  !W.crb.empty(),
+                !W.sbs.empty(), W.casN > 0,        !W.gates.empty()};
     S::on = 0;
-    for (int i = 0; i < 11; i++)
+    for (int i = 0; i < 13; i++)
         S::on |= (uint32_t)b[i] << i;
 }
+// 【改这份模型时】dyn() 里多一种实心块、多一种刺或弹簧，make() 里要跟着加一行；step() 里人走完以后多一样要更新的东西，idle 里要跟着加一条。漏了的话，加 -DCHKSC 编译出来跑会报“提前否决错了”。
+// 附近有没有东西：房间按 16 像素一格，每格记下 72 像素以内有哪几类（会动的按一辈子能到的范围算）。展开一个状态之前查一次，没有的那几类整类不碰。只是提前否决，结果不变
+struct Far {
+    enum : uint32_t { SOL = 1, JT = 2, SPK = 4, SPR = 8, SPN = 16, ASP = 32, ALL = 63 };
+    int x0 = 0, y0 = 0, w = 0, h = 0;
+    std::vector<uint8_t> c;
+    bool dyn = false, idle = false, jtm = false;
+    std::vector<float> sv;
+    struct FB {
+        float l, t, r, b, l2, t2, r2, b2;
+        uint64_t m;
+    };
+    std::vector<FB> fb;
+    std::vector<uint32_t> bm,
+        fm;  // bm、fm：受伤框左上角（bm）或人的位置（fm）在这一格时，可能碰得到的弹跳球、火球组（一位一个）；sv：W.solids 的左、上、右、下四条边，8 块一组；fb：浮空块每组的外框（前四个只算实心的，后四个连单向平台一起算）和它有哪几块；SOL 实心块、JT 单向平台、SPK 刺、SPR 弹簧、SPN 圆刺、ASP 长在块上的圆刺；dyn：有走到哪算哪的块（Kevin 块、箭头块），要按状态里的位置现看；idle：人走完以后没有别的要更新；jtm：单向平台挤得一处能超过 9 块（jl 只取前 9 块，取到哪几块和站的位置有关）
+    void put(float x, float y, float rw, float rh, uint32_t b) {
+        auto cl = [](float v, int o, int n) {
+            return (int)std::max(-1.f, std::min((float)n, std::floor((v - o) / 16)));
+        };
+        const int a = std::max(0, cl(x - 72, x0, w)), e = std::min(w - 1, cl(x + rw + 72, x0, w)),
+                  f = std::max(0, cl(y - 72, y0, h)), g = std::min(h - 1, cl(y + rh + 72, y0, h));
+        for (int j = f; j <= g; j++)
+            for (int i = a; i <= e; i++)
+                c[j * w + i] |= b;
+    }
+    // 长在第 at 种块上的东西会被带着走多远：q = 左、右、上、下；false：一直碰不到
+    bool rng(const World &W, int at, float *q) {
+        q[0] = q[1] = q[2] = q[3] = 0;
+        auto to = [&](float a, float b, float pad) {
+            q[0] = std::min(q[0], a - pad);
+            q[1] = std::max(q[1], a + pad);
+            q[2] = std::min(q[2], b - pad);
+            q[3] = std::max(q[3], b + pad);
+        };
+        if (!at)
+            return true;
+        if (at == 99)
+            return false;
+        if (at >= 200)
+            to(0, 0, 32);
+        else if (at == 10) {
+            to(0, 0, 8);
+            if (W.sgV)
+                to(0, W.sgny - W.sg.y, 8);
+            else
+                to(W.sgnx - W.sg.x, 0, 8);
+        } else if (at >= 80) {
+            const size_t k = at - 80;
+            if (k >= W.casB)
+                to(0, 0, 2);
+            for (auto &r : W.tsT)
+                if (k < r.size() && r[k].on)
+                    to(r[k].x - W.tsb[k].x, r[k].y - W.tsb[k].y, 2);
+        } else if (at < 10) {
+            auto &z = W.zips[at - 1];
+            to(0, 0, 8);
+            to(z.tx - z.r.x, z.ty - z.r.y, 8);
+        } else if (at < 20)
+            dyn = true;
+        else if (at < 30) {
+            auto &z = W.sbs[at - 20];
+            to(0, 0, 8);
+            to(z.x1 - z.r.x, z.y1 - z.r.y, 8);
+        } else if (at < 40)
+            dyn = true;
+        else if (at >= 60) {
+            to(0, 0, 8);
+            q[3] = 1e6f;
+        } else if (at >= 50) {
+            to(0, 0, 8);
+            for (auto &r : W.mpT)
+                if ((size_t)at - 50 < r.size())
+                    to(r[at - 50].first - W.mps[at - 50].x, r[at - 50].second - W.mps[at - 50].y, 8);
+        } else
+            to(0, 0, 40);
+        return true;
+    }
+    void mark(std::vector<uint32_t> &v, uint32_t b, float xa, float xb, float ya, float yb) {
+        auto cl = [](float q, int o, int n) {
+            return (int)std::max(-1.f, std::min((float)n, std::floor((q - o) / 16)));
+        };
+        const int a = std::max(0, cl(xa, x0, w)), e = std::min(w - 1, cl(xb, x0, w)), f = std::max(0, cl(ya, y0, h)),
+                  g = std::min(h - 1, cl(yb, y0, h));
+        for (int j = f; j <= g; j++)
+            for (int i = a; i <= e; i++)
+                v[j * w + i] |= b;
+    }
+    uint32_t bits(const std::vector<uint32_t> &v, int x, int y) const {
+        const int i = (x - x0) >> 4, j = (y - y0) >> 4;
+        return i < 0 || j < 0 || i >= w || j >= h || v.empty() ? 0xffffffffu : v[j * w + i];
+    }  // 房间外头不知道，都当可能
+    void round(const World &W) {
+        bm.clear();
+        fm.clear();
+        if (!W.bump.empty()) {
+            bm.assign((size_t)w * h, 0);
+            for (size_t i = 0; i < W.bump.size() && i < 20; i++) {
+                auto P = [&](std::pair<float, float> q) {
+                    mark(bm, 1u << i, q.first - 28, q.first + 20, q.second - 28, q.second + 20);
+                };
+                if (W.bT.empty())
+                    P(W.bump[i]);
+                else
+                    for (size_t t = 0; t < W.bT.size(); t++)
+                        P(W.bAt((int)i, (int)t));
+            }
+        }  // 碰到要离受伤框（最大 8x9）不到 12 像素
+        if (!W.fb.empty()) {
+            fm.assign((size_t)w * h, 0);
+            for (size_t g = 0; g < W.fb.size() && g < 10; g++) {
+                auto &n = W.fb[g].n;
+                for (size_t i = 0; i < n.size(); i++) {
+                    auto &a = n[i], &b = n[i + 1 < n.size() ? i + 1 : i];
+                    mark(fm, 1u << g, std::min(a.first, b.first) - 26, std::max(a.first, b.first) + 26,
+                         std::min(a.second, b.second) - 34, std::max(a.second, b.second) + 34);
+                }
+            }
+        }
+    }  // 火球沿折线走，离人横 24 竖 32 以外的本来就不看
+    // 等于“W.solids 里有没有一块和这一框相交”
+    bool solid(float x, float y, float w9, float h9) const {
+        const float X = x + w9, Y = y + h9;
+        const float *p = sv.data();
+#ifdef __AVX__
+        const __m256 a = _mm256_set1_ps(X), b = _mm256_set1_ps(Y), c9 = _mm256_set1_ps(x), d = _mm256_set1_ps(y);
+        for (size_t i = 0; i < sv.size(); i += 32)
+            if (_mm256_movemask_ps(
+                    _mm256_and_ps(_mm256_and_ps(_mm256_cmp_ps(a, _mm256_loadu_ps(p + i), _CMP_GT_OQ),
+                                                _mm256_cmp_ps(b, _mm256_loadu_ps(p + i + 8), _CMP_GT_OQ)),
+                                  _mm256_and_ps(_mm256_cmp_ps(c9, _mm256_loadu_ps(p + i + 16), _CMP_LT_OQ),
+                                                _mm256_cmp_ps(d, _mm256_loadu_ps(p + i + 24), _CMP_LT_OQ)))))
+                return true;
+#else
+        for (size_t i = 0; i < sv.size(); i += 32)
+            for (int k = 0; k < 8; k++)
+                if (X > p[i + k] && Y > p[i + 8 + k] && x < p[i + 16 + k] && y < p[i + 24 + k])
+                    return true;
+#endif
+        return false;
+    }
+    void make(const World &W) {
+        sv.assign((W.solids.size() + 7) / 8 * 32, INFINITY);
+        for (size_t i = 0; i < W.solids.size(); i++) {
+            const R &r = W.solids[i];
+            float *p = &sv[i / 8 * 32 + i % 8];
+            p[0] = r.x;
+            p[8] = r.y;
+            p[16] = r.x + r.w;
+            p[24] = r.y + r.h;
+        }
+        fb.clear();
+        int z9 = 0;
+        for (auto &g : W.fgr) {
+            FB q{1e9f, 1e9f, -1e9f, -1e9f, 1e9f, 1e9f, -1e9f, -1e9f, 0};
+            if (g.first != z9 || g.second > 64) {
+                fb.clear();
+                z9 = -1;
+                break;
+            }
+            z9 = g.second;
+            for (int i = g.first; i < g.second; i++) {
+                const R &r = W.fgp[i].r;
+                q.m |= 1ULL << i;
+                auto ex = [&](float &l, float &t, float &a, float &b) {
+                    l = std::min(l, r.x - 2);
+                    t = std::min(t, r.y - 2);
+                    a = std::max(a, r.x + r.w + 2);
+                    b = std::max(b, r.y + std::max(r.h, 5.f) + 2);
+                };
+                if (!W.fgp[i].jt)
+                    ex(q.l, q.t, q.r, q.b);
+                ex(q.l2, q.t2, q.r2, q.b2);
+            }
+            fb.push_back(q);
+        }
+        if (z9 != (int)W.fgp.size() || (int)fb.size() != W.fgN)
+            fb.clear();  // 外框四边各放宽 2 像素：只用来先挡掉，挡不掉的照旧逐块看
+        x0 = ((int)W.bl - 96) & ~15;
+        y0 = ((int)W.bt - 96) & ~15;
+        w = ((int)W.br + 96 - x0) / 16 + 1;
+        h = ((int)W.bb + 96 - y0) / 16 + 1;
+        c.assign((size_t)w * h, 0);
+        round(W);
+        dyn = !W.kev.empty() || !W.mbs.empty();
+        float q[4];
+        auto P = [&](const R &r, int at, uint32_t b) {
+            if (rng(W, at, q))
+                put(r.x + q[0], r.y + q[2], r.w + q[1] - q[0], r.h + q[3] - q[2], b);
+        };
+        for (auto *V : {&W.solids, &W.exb, &W.dreams, &W.fireB, &W.iceB})
+            for (auto &r : *V)
+                P(r, 0, SOL);
+        for (auto &z : W.dbk)
+            P(z.r, 0, SOL);
+        for (auto &z : W.crb)
+            P(z.r, 0, SOL);
+        for (auto &z : W.dsw)
+            P({z.r.x - 10, z.r.y - 10, z.r.w + 20, z.r.h + 20}, 0, SOL);
+        for (auto &z : W.gates)
+            P({z.x, z.y, 16, z.h}, 0, SOL);
+        if (W.hasSG)
+            P(W.sg, 10, SOL);
+        for (size_t i = 0; i < W.zips.size(); i++)
+            P(W.zips[i].r, 1 + (int)i, SOL);
+        for (size_t i = 0; i < W.sbs.size(); i++)
+            P(W.sbs[i].r, 20 + (int)i, SOL);
+        for (size_t i = 0; i < W.bbs.size(); i++)
+            P(W.bbs[i].r, 40 + (int)i, SOL);
+        for (size_t i = 0; i < W.flb.size(); i++)
+            P(W.flb[i].r, 60 + (int)i, SOL);
+        for (auto &z : W.fgp)
+            P(z.r, 200, z.jt ? JT : SOL);
+        for (size_t i = W.casB; i < W.tsb.size(); i++) {
+            const R &r = W.tsb[i];
+            P({r.x, r.y, r.w, r.h + 2}, 0, SOL);
+        }
+        for (size_t i = 0; i < W.tsK(); i++) {
+            P(W.tsb[i], 0, SOL);
+            float hh = W.tsb[i].h;
+            for (auto &r : W.tsT)
+                if (i < r.size() && r[i].on)
+                    hh = std::max(hh, (float)r[i].h);
+            if (!W.tsT.empty())
+                P({W.tsb[i].x, W.tsb[i].y, W.tsb[i].w, hh}, 80 + (int)i, SOL);
+        }
+        for (auto &r : W.jts)
+            P(r, 0, JT);
+        jtm = false;
+        for (auto &r : W.jts) {
+            int n = 0;
+            for (auto &q : W.jts)
+                n += q.x < r.x + r.w + 120 && q.x + q.w > r.x - 120 && q.y < r.y + 120 && q.y > r.y - 120;
+            jtm |= n > 9;
+        }
+        for (auto &r : W.snk)
+            put(r.x, r.y - 8, r.w, 1e6f, JT);
+        for (size_t i = 0; i < W.mps.size(); i++)
+            P(W.mps[i], 50 + (int)i, JT);
+        for (auto &z : W.clouds)
+            put(z.x, z.y - 64, z.w, 133, JT);
+        for (auto &k : W.spikes)
+            P(k.r, k.at, SPK);
+        for (auto &k : W.springs)
+            P({k.x - 14, k.y - 14, 28, 28}, k.at, SPR);
+        for (auto &p : W.spin)
+            put(p.first - 9, p.second - 7, 18, 14, SPN);
+        for (auto &k : W.asp)
+            P({k.r.x - 9, k.r.y - 7, 18, 14}, k.at, ASP);
+        idle = W.dbT.empty() && !W.dynW && !W.space && !W.glN && W.refills.empty() && W.feath.empty() && W.wind == 0 &&
+               W.wtx == 0 && W.exb.empty() && !W.pfN && !W.fgN && W.skT.empty() && W.look.empty() && W.swX.empty() &&
+               W.bossT.empty() && W.bbT.empty() && W.tsb.empty() && W.mps.empty() && W.clouds.empty() && !W.hasSG &&
+               W.wts.empty() && W.boost.empty() && W.mbs.empty() && !W.spx.n && W.bbs.empty() && W.dsw.empty() &&
+               W.gates.empty() && W.crb.empty() && !W.hasSwap && W.zips.empty() && W.kev.empty() && W.flb.empty() &&
+               W.fb.empty();
+    }
+};
 struct LSim {
     const World &W;
     explicit LSim(const World &w) : W(w) {}
+    const Far *far = nullptr;
+    mutable uint32_t fm = 0;
+    mutable int fx = 0, fy = 0;  // fm：以 (fx, fy) 为中心 72 像素以内一定没有的几类（按位）
+    void look(const S &s) const {
+        fm = 0;
+        if (!far)
+            return;
+        const int i = (s.x - far->x0) >> 4, j = (s.y - far->y0) >> 4;
+        if (i < 0 || j < 0 || i >= far->w || j >= far->h)
+            return;
+        uint32_t nr = far->c[j * far->w + i];
+        if (far->dyn) {
+            auto q = [&](int X, int Y, const R &r) {
+                if (X < s.x + 140 && X + r.w > s.x - 140 && Y < s.y + 140 && Y + r.h > s.y - 140)
+                    nr |= Far::SOL | Far::SPK | Far::SPR | Far::ASP;
+            };
+            for (size_t k = 0; k < W.kev.size(); k++)
+                q(s.k[k].x, s.k[k].y, W.kev[k].r);
+            for (size_t k = 0; k < W.mbs.size(); k++)
+                q(s.mb[k].x, s.mb[k].y, W.mbs[k].r);
+        }
+        fm = Far::ALL & ~nr;
+        fx = s.x;
+        fy = s.y;
+    }
+    bool no(const S &s, uint32_t b) const {
+        return (fm & b) && (unsigned)(s.x - fx + 40) <= 80u && (unsigned)(s.y - fy + 40) <= 80u;
+    }  // 人身边（离中心 40 像素以内时）没有这类
+    bool noR(uint32_t b, float x, float y, float w, float h) const {
+        return (fm & b) && x >= fx - 72 && x + w <= fx + 72 && y >= fy - 72 && y + h <= fy + 72;
+    }  // 这一框里没有这类
     struct JL {
         R a[32];
         int n = 0;
         const R *begin() const { return a; }
         const R *end() const { return a + n; }
     };
+#ifdef CHKSC
+    static void bad9(const char *k) {
+        fprintf(stderr, "提前否决错了 %s\n", k);
+        static int n = 0;
+        if (++n > 20)
+            abort();
+    }
     JL jl(const S &s) const {
+        if (!s.th && !W.glN && no(s, Far::JT)) {
+            const uint32_t b = fm;
+            fm = 0;
+            JL q = jlF(s);
+            fm = b;
+            for (auto &r : q)
+                if (hit(s.x - 28, s.y - 36, 56, 64, r.x, r.y, r.w, r.h))
+                    bad9("jl");
+        }
+        return jlF(s);
+    }
+#define JL9 jlF
+#else
+#define JL9 jl
+#endif
+    JL JL9(const S &s) const {
         JL q;
+        if (!s.th && !W.glN && no(s, Far::JT))
+            return q;
         for (auto &r : W.jts)
             if (q.n < 9 && (s.th || (r.x < s.x + 40 && r.x + r.w > s.x - 40 && r.y < s.y + 40 && r.y > s.y - 40)))
                 q.a[q.n++] = r;
@@ -1293,15 +1783,117 @@ struct LSim {
                 }
         return q;
     }
-    // ---- 实心
+#ifdef CHKSC  // 检查用的编译：每次提前否决、走捷径，都和老老实实查一遍对一对
+    template <class F>
+    auto two9(const char *k, F f) const {
+        auto r = f();
+        LSim &m = const_cast<LSim &>(*this);
+        const Far *q = far;
+        const uint32_t b = fm;
+        m.far = nullptr;
+        fm = 0;
+        auto r0 = f();
+        m.far = q;
+        fm = b;
+        if (r != r0)
+            bad9(k);
+        return r0;
+    }
     bool dyn(const S &s, float x, float y, float w, float h, long long skip = 0) const {
+        return two9("dyn", [&] { return dynF(s, x, y, w, h, skip); });
+    }
+    bool spikeAt(const S &s, int x, int y, bool hurt) const {
+        return two9("spikeAt", [&] { return spikeAtF(s, x, y, hurt); });
+    }
+    bool aspHit(const S &s, float x, float y, float w, float h) const {
+        return two9("aspHit", [&] { return aspHitF(s, x, y, w, h); });
+    }
+    bool spHit(const S &s, float x, float y, float w, float h, int t = 1 << 28) const {
+        return two9("spHit", [&] { return spHitF(s, x, y, w, h, t); });
+    }
+    void clr9(const S &s, int dx, int dy) const {
+        S q = s;
+        two9("clr", [&] { return 0; });
+        LSim &m = const_cast<LSim &>(*this);
+        const Far *f = far;
+        const uint32_t b = fm;
+        m.far = nullptr;
+        fm = 0;
+        bool z = false;
+        for (int d = sgn(dx); q.x != s.x + dx; q.x += d)
+            z |= sol(q, q.x + d, q.y);
+        for (int d = sgn(dy); q.y != s.y + dy; q.y += d)
+            z |= sol(q, q.x, q.y + d) || (d > 0 && jtD(q, q.x, q.y));
+        m.far = f;
+        fm = b;
+        if (z)
+            bad9("clr");
+    }
+    void hz9(const S &s, float hx, float ht, float hw, float hh) const {
+        if (no(s, Far::SPK))
+            for (auto &k : W.spikes) {
+                R r = spk(s, k);
+                if (hit(hx, ht, hw, hh, r.x, r.y, r.w, r.h))
+                    bad9("spikes");
+            }
+        if (no(s, Far::SPR))
+            for (auto &p : W.springs)
+                if (p.use) {
+                    R r{p.x, p.y, 0, 0};
+                    if (p.at) {
+                        Spike q{{p.x, p.y, 0, 0}, 0, p.at};
+                        r = spk(s, q);
+                    }
+                    if (hit(hx, ht, hw, hh, r.x - 10, r.y - 10, 20, 20))
+                        bad9("springs");
+                }
+        if (far) {
+            for (size_t i = 0; i < W.bump.size() && i < 20; i++)
+                if (!s.brF[i] && !(far->bits(far->bm, (int)hx, (int)ht) >> i & 1)) {
+                    auto b = W.bAt((int)i, s.igt - s.t0 - W.bOff + W.trkOff);
+                    float ex = b.first - std::max(hx, std::min(b.first, hx + hw)),
+                          ey = b.second - std::max(ht, std::min(b.second, ht + hh));
+                    if (ex * ex + ey * ey < 144.f)
+                        bad9("bump");
+                }
+            for (size_t g = 0; g < W.fb.size() && g < 10; g++)
+                if (!(far->bits(far->fm, s.x, s.y) >> g & 1))
+                    for (int i = 0; i < W.fb[g].amt; i++) {
+                        float pc = s.fbP[g] + (float)i / W.fb[g].amt;
+                        pc -= (int)pc;
+                        auto b = W.fbPos(W.fb[g], pc);
+                        if (!(std::fabs(b.first - s.x) > 24 || std::fabs(b.second - s.y) > 32))
+                            bad9("fb");
+                    }
+        }
+    }
+#define DYN9 dynF
+#define SPK9 spikeAtF
+#define ASP9 aspHitF
+#define SPH9 spHitF
+#define TD9
+#else
+#define DYN9 dyn
+#define SPK9 spikeAt
+#define ASP9 aspHit
+#define SPH9 spHit
+#define TD9 = 1 << 28
+#endif
+    // ---- 实心
+    bool DYN9(const S &s, float x, float y, float w, float h, long long skip = 0) const {
+        if (noR(Far::SOL, x, y, w, h))
+            return false;
         if (W.core)
             for (auto &r : s.hot ? W.fireB : W.iceB)
                 if (hit(x, y, w, h, r.x + 2, r.y + 3, r.w - 4, r.h - 5))
                     return true;  // 火墙、冰块里面还有一块实心（四周各缩 2～3 像素），能隔着它蹬墙
-        for (auto &r : W.solids)
-            if (hit(x, y, w, h, r.x, r.y, r.w, r.h))
+        if (far) {
+            if (far->solid(x, y, w, h))
                 return true;
+        } else
+            for (auto &r : W.solids)
+                if (hit(x, y, w, h, r.x, r.y, r.w, r.h))
+                    return true;
         if (W.fgN && fgHit(s, x, y, w, h, skip >> 46 & 1) >= 0)
             return true;
         for (size_t i = 0; i < W.flb.size(); i++)
@@ -1311,7 +1903,16 @@ struct LSim {
         if (!W.tsb.empty()) {
             const World::TP *q =
                 W.tsT.empty() ? nullptr : W.tsT[std::min<size_t>(std::max<int>(s.tsi, 0), W.tsT.size() - 1)].data();
-            for (size_t i = 0; i < W.tsb.size(); i++)
+            if (W.casN) {
+                const uint32_t m = s.cs.on & ~(uint32_t)((unsigned long long)skip >> (48 + W.casB));
+                for (int i = 0; i < W.casN; i++)
+                    if (m >> i & 1) {
+                        const R &r = W.tsb[W.casB + i];
+                        if (hit(x, y, w, h, r.x, r.y + casO(s, i), r.w, r.h))
+                            return true;
+                    }
+            }
+            for (size_t i = 0; i < W.tsK(); i++)
                 if (!(skip >> (48 + i) & 1) && !(skip & 4 && W.tsDr >> i & 1)) {
                     if (!q) {
                         if (hit(x, y, w, h, W.tsb[i].x, W.tsb[i].y, W.tsb[i].w, W.tsb[i].h))
@@ -1361,8 +1962,7 @@ struct LSim {
             hit(x, y, w, h, W.sg.x + (W.sgV ? 0 : s.sgx), W.sg.y + (W.sgV ? s.sgx : 0), W.sg.w, W.sg.h))
             return true;
         for (size_t i = 0; i < W.gates.size(); i++)
-            if (s.g[i].h > 0 && !(skip & 2) &&
-                hit(x, y, w, h, W.gates[i].x, W.gates[i].y, W.gates[i].type == 2 ? 16 : 8, s.g[i].h))
+            if (!(skip & 2) && hit(x, y, w, h, W.gates[i].x, W.gates[i].y, W.gates[i].type == 2 ? 16 : 8, s.g[i].h))
                 return true;
         return false;
     }
@@ -1379,6 +1979,9 @@ struct LSim {
     }
     bool swimC(const S &s) const { return wat(s, -8) && wat(s, 0); }
     // ---- 果冻块（Player.DreamDashCheck / DreamDashBegin / DreamDashUpdate / DreamDashEnd）
+    static int casO(const S &s, int i) {
+        return (s.cs.o1 >> i & 1) + 2 * (s.cs.o2 >> i & 1);
+    }  // 第 i 块节拍块往下错开几像素
     bool dreamAt(const S &s, int x, int y) const {
         if (W.noDD)
             return false;
@@ -1458,7 +2061,7 @@ struct LSim {
         }
         if (s.ddT > 0)
             return DREAM;
-        s.freeze = 3;
+        frz(s, 3);
         if (jumpP(s) && s.ddx != 0) {
             s.dj = true;
             jump(s);
@@ -1514,7 +2117,13 @@ struct LSim {
         if (k.at >= 80) {
             if (k.at == 99)
                 r.y = -1e7f;
-            else if (!W.tsT.empty()) {
+            else if (k.at - 80 >= (int)W.casB) {
+                const int c = k.at - 80 - (int)W.casB;
+                if (s.cs.on >> c & 1)
+                    r.y += casO(s, c);
+                else
+                    r.y = -1e7f;
+            } else if (!W.tsT.empty()) {
                 auto &q = W.tsT[std::min<size_t>(std::max<int>(s.tsi, 0), W.tsT.size() - 1)][k.at - 80];
                 r.x += q.x - W.tsb[k.at - 80].x;
                 r.y += q.y - W.tsb[k.at - 80].y;
@@ -1556,8 +2165,10 @@ struct LSim {
         }
         return r;
     }
-    bool spikeAt(const S &s, int x, int y, bool hurt) const {
+    bool SPK9(const S &s, int x, int y, bool hurt) const {
         float h = hurt ? (s.duck ? 4 : 9) : ph(s), t = hurt ? (s.duck ? y - 6 : y - 11) : y - ph(s);
+        if (noR(Far::SPK, x - 4, t, 8, h))
+            return false;
         for (auto &k : W.spikes) {
             R r = spk(s, k);
             if (hit(x - 4, t, 8, h, r.x, r.y, r.w, r.h))
@@ -1569,7 +2180,9 @@ struct LSim {
         float h = hurt ? (s.duck ? 4 : 9) : ph(s), t = hurt ? (s.duck ? y - 6 : y - 11) : y - ph(s);
         return spHit(s, x - 4, t, 8, h) || aspHit(s, x - 4, t, 8, h) || spikeAt(s, x, y, hurt);
     }
-    bool aspHit(const S &s, float x, float y, float w, float h) const {
+    bool ASP9(const S &s, float x, float y, float w, float h) const {
+        if (noR(Far::ASP, x, y, w, h))
+            return false;
         for (auto &k : W.asp) {
             R r = spk(s, k);
             if (World::spinHit(r.x, r.y, x, y, w, h))
@@ -1601,7 +2214,33 @@ struct LSim {
         }
     }
     // ---- 移动
+    // 一路都空着就一步走到：扫过的整块里没有砖、没有实心块（往下走还要没有单向平台），和一个像素一个像素走结果一样
+    bool clr(const S &s, int dx, int dy) const {
+        if (std::abs(dx + dy) > 24 || (dy > 0 && (!far || far->jtm)))
+            return false;
+        const bool z = s.st == STAR;
+        const int h = z ? 8 : ph(s), l = s.x - 4 + std::min(dx, 0), t = (z ? s.y - 2 : s.y) - h + std::min(dy, 0),
+                  w = 8 + std::abs(dx), hh = h + std::abs(dy);
+        if (W.tile(l, t, l + w, t + hh) || dyn(s, l, t, w, hh))
+            return false;
+        if (dy > 0)
+            for (const R &r : jl(s))
+                if (hit(l, t, w, hh, r.x, r.y, r.w, r.h))
+                    return false;
+        return true;
+    }
+#ifdef CHKSC
+#define CLR9(s, a, b) clr9(s, a, b);
+#define HZ9 hz9(s, hx, ht, hw, hh);
+#else
+#define CLR9(s, a, b)
+#define HZ9
+#endif
     bool moveHx(S &s, int n) const {
+        if ((n > 1 || n < -1) && clr(s, n, 0)) {
+            CLR9(s, n, 0) s.x += n;
+            return false;
+        }
         int d = n > 0 ? 1 : -1;
         while (n) {
             if (sol(s, s.x + d, s.y)) {
@@ -1614,6 +2253,10 @@ struct LSim {
         return false;
     }
     bool moveVx(S &s, int n) const {
+        if ((n > 1 || n < -1) && clr(s, 0, n)) {
+            CLR9(s, 0, n) s.y += n;
+            return false;
+        }
         int d = n > 0 ? 1 : -1;
         while (n) {
             if (sol(s, s.x, s.y + d) || (d > 0 && jtD(s, s.x, s.y))) {
@@ -1631,17 +2274,17 @@ struct LSim {
         if (!dba(s) || (W.dbk.empty() && W.kev.empty() && W.dsw.empty()) || (dx ? dx != sgn(s.ddx) : dy != sgn(s.ddy)))
             return 0;
         int h = ph(s), x = s.x + dx - 4, y = s.y + dy - h;
+        if (W.tile(x, y, x + 8, y + h))
+            return 0;
         for (size_t i = 0; i < W.dsw.size(); i++)
             if (!(s.dsp >> i & 1) && W.dsw[i].dx == dx && W.dsw[i].dy == dy &&
                 hit(x, y, 8, h, W.dsw[i].r.x, W.dsw[i].r.y + (s.dsm >> (2 * i) & 3), W.dsw[i].r.w, W.dsw[i].r.h)) {
                 dswPress(s, i);
                 return 0;
             }  // 地上的开关按下去 8 像素，人跟着掉
-        if (W.tile(x, y, x + 8, y + h))
-            return 0;
         for (size_t i = 0; i < W.dbk.size(); i++)
             if (!(s.dbx >> i & 1) && hit(x, y, 8, h, W.dbk[i].r.x, W.dbk[i].r.y, W.dbk[i].r.w, W.dbk[i].r.h)) {
-                if (!W.dbk[i].can && s.st != RDASH)
+                if (W.dbk[i].ck || (!W.dbk[i].can && s.st != RDASH))
                     return 0;
                 s.dbx |= 1 << i;
                 s.pfz = 1;
@@ -1916,7 +2559,7 @@ struct LSim {
             s.boN = 0;
         } else if (st == RDASH) {
             s.dashOg = false;
-            s.freeze = 3;
+            frz(s, 3);
             s.dcd = 0.2f;
             s.drcd = 0.1f;
             s.datk = 0.3f;
@@ -1955,7 +2598,7 @@ struct LSim {
             }
         } else if (st == DASH) {
             s.dashOg = s.og;
-            s.freeze = 3;
+            frz(s, 3);
             s.dcd = 0.2f;
             s.drcd = 0.1f;
             s.wsT = 1.2f;
@@ -2042,6 +2685,150 @@ struct LSim {
         s.scaleY = 1.4f;
         s.jf = true;
     }
+    // ---- 节拍块。一拍 1/6 秒，八拍换一种颜色；换之前那一拍先挪 1 像素（WillToggle），换的那一刻只改“该不该实”，块自己下一次更新时才真的变
+    void frz(S &s, int n) const {
+        if (W.casN) {
+            if (s.freeze >= n)
+                return;
+            casAdv(s, n == 3 ? .05f : n == 6 ? .1f : n == 9 ? .15f : n == 12 ? .2f : n * DT);
+        }
+        s.freeze = n;
+    }  // Celeste.Freeze
+    void casLow(S &s, int i) const {
+        const R &r = W.tsb[W.casB + i];
+        const float t = s.st == STAR ? s.y - 10 : s.y - ph(s);
+        const uint16_t b = (uint16_t)(1u << i);
+        if ((s.cs.on & b) && t >= r.y + casO(s, i) + r.h - 1)
+            s.cs.low |= b;
+        else
+            s.cs.low &= (uint16_t)~b;
+    }
+    void casSh(S &s, int i, int d) const {
+        const size_t k = W.casB + i;
+        const R &r = W.tsb[k];
+        int o = casO(s, i), X = (int)r.x, Y = (int)r.y + o;
+        if (s.cs.on >> i & 1)
+            plat(s, X, Y, r.w, r.h, 0, d / DT, 1LL << (48 + k), 0, d);
+        o = std::max(0, std::min(3, o + d));
+        const uint16_t b = (uint16_t)(1u << i);
+        s.cs.o1 = (uint16_t)(o & 1 ? s.cs.o1 | b : s.cs.o1 & ~b);
+        s.cs.o2 = (uint16_t)(o & 2 ? s.cs.o2 | b : s.cs.o2 & ~b);
+    }
+    void casAdv(S &s, float t) const {
+        CasS &c = s.cs;
+        c.bt += t;
+        if (c.bt < 1.f / 6.f)
+            return;
+        c.bt -= 1.f / 6.f;
+        c.bi++;
+        if (c.bi % 8 == 0) {
+            c.ci = (uint8_t)((c.ci + 1) % W.casM);
+            return;
+        }
+        if ((c.bi + 1) % 8)
+            return;
+        const int nx = (c.ci + 1) % W.casM;
+        for (int i = 0; i < W.casN && !s.dead; i++)
+            if (const int x = W.cas[i].ix; x == nx || x == c.ci) {
+                casSh(s, i, c.on >> i & 1 ? 1 : -1);
+                casLow(s, i);
+            }
+    }
+    void casMgr(S &s) const {
+        if (s.cs.fl & 1)
+            s.cs.fl &= 0xfe;
+        else
+            casAdv(s, DT * W.casT);
+    }  // CassetteBlockManager.Update
+    // 块要变实、人（或西奥）正在里面：往上顶 1～4 像素；同组别的块再往下 4 像素会碰到，或者没地方，就顶不了（先不变实）
+    bool casUp(S &s, int i, bool t9) const {
+        const R &r = W.tsb[W.casB + i];
+        const int g = W.cas[i].g, h = t9 ? 10 : ph(s);
+        auto in = [&](const R &q, float o) {
+            return t9             ? hit(s.tx - 4, s.ty - h, 8, h, q.x, q.y + o, q.w, q.h)
+                   : s.st == STAR ? hit(s.x - 4, s.y - 10, 8, 8, q.x, q.y + o, q.w, q.h)
+                                  : hit(s.x - 4, s.y - h, 8, h, q.x, q.y + o, q.w, q.h);
+        };
+        if (!in(r, casO(s, i)))
+            return true;
+        for (int j = 0; j < W.casN; j++)
+            if (j != i && W.cas[j].g == g && in(W.tsb[W.casB + j], casO(s, j) + 4))
+                return false;
+        const uint16_t b = (uint16_t)(1u << i), o = s.cs.on;
+        s.cs.on |= b;
+        bool ok = false;
+        for (int q = 1; q <= 4 && !ok; q++)
+            if (t9 ? !thSol(s, s.tx, s.ty - q, 0) : !sol(s, s.x, s.y - q)) {
+                if (t9)
+                    s.ty -= q;
+                else
+                    s.y -= q;
+                ok = true;
+            }
+        s.cs.on = o;
+        return ok;
+    }
+    void casOn(S &s, int g) const {
+        for (int i = 0; i < W.casN; i++)
+            if (W.cas[i].g == g) {
+                if (s.th && !s.hold && !casUp(s, i, true))
+                    return;
+                if (!casUp(s, i, false))
+                    return;
+            }
+        for (int i = 0; i < W.casN; i++)
+            if (W.cas[i].g == g) {
+                const uint16_t b = (uint16_t)(1u << i);
+                s.cs.on |= b;
+                if (W.cas[i].ld)
+                    s.cs.lf |= b;
+                casSh(s, i, -1);
+                if (s.dead)
+                    return;
+                casLow(s, i);
+            }
+    }
+    // m 里的块各更新一次：该虚的往下 1 像素、关掉
+    void casUpd(S &s, uint16_t m) const {
+        for (int i = 0; m && i < W.casN; i++)
+            if (m >> i & 1) {
+                const uint16_t b = (uint16_t)(1u << i);
+                s.cs.lf &= (uint16_t)~b;
+                if (W.cas[i].ix != s.cs.ci && (s.cs.on & b)) {
+                    casSh(s, i, 1);
+                    if (s.dead)
+                        return;
+                    s.cs.on &= (uint16_t)~b;
+                }
+                casLow(s, i);
+            }
+    }
+    void casOff(S &s) const {
+        uint32_t dn = 0;
+        const uint16_t on = s.cs.on;
+        for (int i = 0; i < W.casN; i++)
+            if (!(on >> i & 1) && W.cas[i].ix == s.cs.ci && !(dn >> W.cas[i].g & 1)) {
+                dn |= 1u << W.cas[i].g;
+                bool all = true;
+                for (int j = 0; j < W.casN; j++)
+                    if (W.cas[j].g == W.cas[i].g && (on >> j & 1))
+                        all = false;
+                if (all)
+                    casOn(s, W.cas[i].g);
+                if (s.dead)
+                    return;
+            }
+    }  // 没实的块（深度 8990，最先更新）
+    void casLift(S &s, int d) const {
+        const int h = ph(s);
+        for (int i = 0; i < W.casN; i++)
+            if ((s.cs.on >> i & 1) && hit(s.x - 3 * d - 4, s.y - h, 8, h, W.tsb[W.casB + i].x,
+                                          W.tsb[W.casB + i].y + casO(s, i), W.tsb[W.casB + i].w, W.tsb[W.casB + i].h)) {
+                if (s.cs.lf >> i & 1)
+                    setLift(s, 0, -1 / DT);
+                return;
+            }
+    }
     void wallJump(S &s, int d) const {
         s.duck = false;
         useJ(s);
@@ -2075,10 +2862,12 @@ struct LSim {
                     break;
                 }
         }
-        if (s.clx == 0 && s.cly == 0 && s.llx == 0 && s.lly == 0 && !W.tsT.empty()) {
+        if (W.casN && s.cs.lf && s.clx == 0 && s.cly == 0 && s.llx == 0 && s.lly == 0)
+            casLift(s, d);
+        if (s.clx == 0 && s.cly == 0 && s.llx == 0 && s.lly == 0 && !W.tsT.empty() && W.trK != 2) {
             int h = ph(s);
             auto &Q = W.tsT[std::min<size_t>(std::max<int>(s.tsi, 0), W.tsT.size() - 1)];
-            for (size_t i = 0; i < W.tsb.size(); i++)
+            for (size_t i = 0; i < W.tsK(); i++)
                 if (Q[i].on && hit(s.x - 3 * d - 4, s.y - h, 8, h, Q[i].x, Q[i].y, W.tsb[i].w,
                                    Q[i].h >= 0 ? Q[i].h : W.tsb[i].h)) {
                     setLift(s, Q[i].ex / DT, Q[i].ey / DT);
@@ -2135,10 +2924,22 @@ struct LSim {
                     }
                 }
         }
-        return bnd(s, d) && sol(s, s.x + d * n, s.y);
+        return bnd(s, d) && sol(s, s.x + d * n, s.y) && !cbk(s, d * n, 0, true);
     }
     bool swAng(const S &s) const { return std::fabs(s.ddx) <= 0.2f && s.ddy <= -0.75f; }
-    bool climbChk(const S &s, int d, int ya) const { return bnd(s, d) && sol(s, s.x + d * 2, s.y + ya); }
+    bool cbk(const S &s, int dx, int dy, bool ed) const {
+        if (W.cbks.empty())
+            return false;
+        const int h = ph(s);
+        for (auto &z : W.cbks)
+            if ((z.k == 0 || (!ed && (z.k == 1 || !s.hot))) &&
+                hit(s.x + dx - 4, s.y + dy - h, 8, h, z.r.x, z.r.y, z.r.w, z.r.h))
+                return true;
+        return false;
+    }  // 人挪 (dx,dy) 以后碰不碰得到抓不住的墙；ed 只看隐形墙
+    bool climbChk(const S &s, int d, int ya) const {
+        return bnd(s, d) && sol(s, s.x + d * 2, s.y + ya) && !cbk(s, d * 2, ya, false);
+    }
     bool tired(const S &s) const { return (s.wbT > 0 ? s.stam + 27.5f : s.stam) < 20.f; }
     bool tryPick(S &s) const {
         if (W.glN && !s.hold && cur.gc && glPick(s))
@@ -2212,9 +3013,10 @@ struct LSim {
             }
             if (s.duck) {
                 if (s.og && in.my != 1) {
-                    if (canUn(s))
+                    if (canUn(s)) {
                         s.duck = false;
-                    else if (s.vx == 0)
+                        s.scaleY = 1.2f;
+                    } else if (s.vx == 0)
                         for (int n = 4; n > 0; n--) {
                             if (canUnAt(s, s.x + n)) {
                                 moveH(s, 50.f * DT, false);
@@ -2226,8 +3028,10 @@ struct LSim {
                             }
                         }
                 }
-            } else if (s.og && in.my == 1 && s.vy >= 0)
+            } else if (s.og && in.my == 1 && s.vy >= 0) {
                 s.duck = true;
+                s.scaleY = 0.6f;
+            }
         } else {
             holdUpd(s);
         }
@@ -2259,22 +3063,27 @@ struct LSim {
                              : s.wmu    ? 0.f
                                         : 40.f,
                              (float)(300.0 * (double)DT));
-        } else if (in.my == 1 && s.vy >= mf0)
+        } else if (in.my == 1 && s.vy >= mf0) {
             s.maxFall = appr(s.maxFall, mf1, (float)(300.0 * (double)DT));
-        else
+            if (const float m6 = mf0 + (mf1 - mf0) * 0.5f; s.vy >= m6)
+                s.scaleY = 1.f + 0.5f * std::min(1.f, (s.vy - m6) / (mf1 - m6));
+        } else
             s.maxFall = appr(s.maxFall, mf0, (float)(300.0 * (double)DT));
         if (!s.og) {
             float t2 = s.maxFall;
             if (s.gh >= 0)
                 s.hcd = in.my == 1;
             if ((s.moveX == s.face || (s.moveX == 0 && in.gc)) && in.my != 1) {
-                if (s.vy >= 0 && s.wsT > 0 && !s.hold && bnd(s, s.face) && sol(s, s.x + s.face, s.y) && canUn(s)) {
+                if (s.vy >= 0 && s.wsT > 0 && !s.hold && bnd(s, s.face) && sol(s, s.x + s.face, s.y) &&
+                    !cbk(s, s.face, 0, true) && canUn(s)) {
                     s.duck = false;
                     s.wsDir = s.face;
                 }
                 if (s.wsDir != 0) {
                     if (cur.gc)
                         s.ctd = s.wsDir;
+                    if (s.wsT > 0.6f && cbk(s, s.wsDir, 0, false))
+                        s.wsT = 0.6f;
                     t2 = 160.f + (20.f - 160.f) * (s.wsT / 1.2f);
                 }  // 按着抓贴墙下滑也算踩着这块（ClimbTrigger）
             }
@@ -2296,14 +3105,14 @@ struct LSim {
                 jump(s);
             else if (canUn(s)) {
                 if (wjc(s, 1)) {
-                    if (s.face == 1 && in.gc && s.stam > 0 && !s.hold)
+                    if (s.face == 1 && in.gc && s.stam > 0 && !s.hold && !cbk(s, 3, 0, false))
                         climbJump(s);
                     else if (s.datk > 0 && swAng(s))
                         superWall(s, -1);
                     else
                         wallJump(s, -1);
                 } else if (wjc(s, -1)) {
-                    if (s.face == -1 && in.gc && s.stam > 0 && !s.hold)
+                    if (s.face == -1 && in.gc && s.stam > 0 && !s.hold && !cbk(s, -3, 0, false))
                         climbJump(s);
                     else if (s.datk > 0 && swAng(s))
                         superWall(s, 1);
@@ -2460,7 +3269,8 @@ struct LSim {
             }
             return NORMAL;
         }
-        if (s.cnm <= 0 && s.hot && wbChk(s)) {
+        const bool cb9 = cbk(s, s.face, 0, false);
+        if (s.cnm <= 0 && s.hot && !cb9 && wbChk(s)) {
             s.wbg = true;
             s.vy = appr(s.vy, -160.f, 600.f * DT);
             setLift(s, 0, std::max(s.vy, -80.f));
@@ -2472,7 +3282,9 @@ struct LSim {
         float n = 0;
         bool f = false;
         if (s.cnm <= 0) {
-            if (in.my == -1) {
+            if (cb9)
+                f = true;
+            else if (in.my == -1) {
                 n = -45;
                 if (sol(s, s.x, s.y - 1) ||
                     ((ledge(s, s.x + s.face * 8, s.y, false) || sol(s, s.x, s.y - 6)) && slip(s, -1))) {
@@ -2541,14 +3353,14 @@ struct LSim {
             }
         } else if (jumpP(s) && canUn(s)) {
             if (wjc(s, 1)) {
-                if (s.face == 1 && in.gc && s.stam > 0 && !s.hold)
+                if (s.face == 1 && in.gc && s.stam > 0 && !s.hold && !cbk(s, 3, 0, false))
                     climbJump(s);
                 else
                     wallJump(s, -1);
                 return NORMAL;
             }
             if (wjc(s, -1)) {
-                if (s.face == -1 && in.gc && s.stam > 0 && !s.hold)
+                if (s.face == -1 && in.gc && s.stam > 0 && !s.hold && !cbk(s, -3, 0, false))
                     climbJump(s);
                 else
                     wallJump(s, 1);
@@ -2671,8 +3483,15 @@ struct LSim {
         }
         if (dashReady(s))
             return startDash(s);
-        if (cur.gc && !tired(s) && !s.duck && tryPick(s))
-            return PICKUP;
+        if (cur.gc && !tired(s) && !s.duck) {
+            if (tryPick(s))
+                return PICKUP;
+            if (s.th && s.hold && s.gh < 0 && s.tcT <= 0 &&
+                hit(s.x - 4, s.y - ph(s), 8, ph(s), s.tx - 8, s.ty - 16, 16, 22)) {
+                s.minHold = 0.35f;
+                return PICKUP;
+            }
+        } /* 抱着西奥被炸飞：游戏不查手里有没有，会再抓一遍 */
         s.vy = appr(s.vy, 160.f, (s.vy < 0 ? 450.f : 225.f) * DT);
         s.vx = appr(s.vx, 0, 200.f * DT);
         return std::sqrt(s.vx * s.vx + s.vy * s.vy) < 220.f ? NORMAL : LAUNCH;
@@ -2695,6 +3514,7 @@ struct LSim {
         s.wbT = 0;
         s.vy = s.varS = -140;
         s.duck = dk;
+        s.scaleY = 1.4f;
     }
     // 河豚（Puffer）：全程自己算；pfOrd 的位：1 在人物之后更新
     void pfBoom(S &s, float bx, float by, bool upd) const {
@@ -2709,7 +3529,7 @@ struct LSim {
         float nx = std::max(cx - hw, std::min(bx, cx + hw)), ny = std::max(cy - hh, std::min(by, cy + hh));
         if ((nx - bx) * (nx - bx) + (ny - by) * (ny - by) >= 1600.f || pfBlk(bx, by, cx, cy))
             return;
-        s.freeze = 6;
+        frz(s, 6);
         float dx = cx - bx, dy = cy - by;
         s.vx = dx != 0 ? 280.f * sgn(dx) : 0;
         s.vy = dx != 0 ? 0 : 280.f * (dy > 0 ? 1 : -1);
@@ -2920,7 +3740,7 @@ struct LSim {
             s.vx = s.vx == 0 ? -s.face * 100.f : sgn(s.vx) * 100.f;
     }
     void explode(S &s, float bx, float by, bool snap = false) const {
-        s.freeze = 6;
+        frz(s, 6);
         float cx = s.x,
               cy = snap     ? s.y - ph(s) / 2.f
                    : s.duck ? s.y - 4
@@ -3075,14 +3895,7 @@ struct LSim {
                     s.pkT = 0.16f;
                     return;
                 }
-                s.pkT -= DT;
-                float t = 1 - std::max(0.f, s.pkT) / 0.16f,
-                      e = t <= .5f ? 4 * t * t * t : 1 - 4 * (1 - t) * (1 - t) * (1 - t), u = 1 - e,
-                      qx = s.cbx + sgn(s.cbx) * 2, qy = -14;
-                s.cox = u * u * s.cbx + 2 * u * e * qx;
-                s.coy = u * u * s.cby + 2 * u * e * qy + e * e * -12.f;
-                if (s.pkT <= 0)
-                    s.pk = 100;
+                pkTw(s);
                 return;
             }
             if (s.pk == 100) {
@@ -3098,6 +3911,16 @@ struct LSim {
             if (s.gh >= 0)
                 glBoost(s);
         }
+    }
+    // 抓起来那 0.16 秒的补间。它挂在人身上，抓到一半被怪弹开也照样走完
+    RARE9 void pkTw(S &s) const {
+        s.pkT -= DT;
+        float t = 1 - std::max(0.f, s.pkT) / 0.16f, e = t <= .5f ? 4 * t * t * t : 1 - 4 * (1 - t) * (1 - t) * (1 - t),
+              u = 1 - e, qx = s.cbx + sgn(s.cbx) * 2, qy = -14;
+        s.cox = u * u * s.cbx + 2 * u * e * qx;
+        s.coy = u * u * s.cby + 2 * u * e * qy + e * e * -12.f;
+        if (s.pkT <= 0)
+            s.pk = 100;
     }
     void die(S &s) const { s.dead = true; }
     // ---- 圆刺和镜头的真时刻表（W.spx.n > 0 才用）
@@ -3124,7 +3947,9 @@ struct LSim {
                 return (int)i;
         return -1;
     }
-    bool spHit(const S &s, float x, float y, float w, float h, int t = 1 << 28) const {
+    bool SPH9(const S &s, float x, float y, float w, float h, int t TD9) const {
+        if (noR(Far::SPN, x, y, w, h))
+            return false;
         if (!W.spx.n)
             return !(W.spx.mute && t < 1 << 28) && W.spinAny(x, y, w, h, t);
         int a = ((int)std::floor(x)) >> 4, b = ((int)std::ceil(x + w)) >> 4, c = ((int)std::floor(y)) >> 4,
@@ -3142,7 +3967,7 @@ struct LSim {
     }
     void spInit(S &s) const {
         const auto &X = W.spx;
-        if (!X.n)
+        if (!X.n && !X.on)
             return;
         s.cmx = X.cam[0];
         s.cmy = X.cam[1];
@@ -3164,7 +3989,7 @@ struct LSim {
     }
     // 别处来的进房状态（早几帧由 igt 的负数带着，节拍跟着提前）：刚换完房，镜头正停在目标上，看得见的都已经查过一遍
     void spRoot(S &s) const {
-        if (!W.spx.n)
+        if (!W.spx.n && !W.spx.on)
             return;
         spInit(s);
         spCam(s, true);
@@ -3281,7 +4106,10 @@ struct LSim {
             if ((s.ckb >> i & 1) && U < q.y + 32 && L + 8 > q.x && L < q.x + q.w)
                 vy = std::min(vy, q.y - 180.f);
         }
-        float K = snap ? 1.f : X.K[spT(s.igt + spK(s))];
+        float K = snap                        ? 1.f
+                  : W.skS && DT != 0.0166667f ? 1.f - (float)std::pow((double)0.01f, (double)DT)
+                  : W.skS                     ? X.K0
+                                              : X.K[spT(s.igt + spK(s))];
         s.cmx += nf(nf(vx - s.cmx) * K);
         s.cmy += nf(nf(vy - s.cmy) * K);
     }
@@ -3315,6 +4143,19 @@ struct LSim {
         }
 #endif
     }
+    RARE9 void spClk(const S &s, uint64_t *a, uint64_t *b) const {
+        const auto &X = W.spx;
+        for (int w = 0; w < SPW; w++)
+            a[w] = b[w] = 0;
+        for (int i = 0; i < X.n; i++) {
+            const double p = (double)s.sk9.ta - (double)X.of[i], q = p - (double)DT;
+            const uint64_t u = 1ull << (i & 63);
+            if (std::floor(q / (double)0.05f) < std::floor(p / (double)0.05f))
+                a[i >> 6] |= u;
+            if (std::floor(q / (double)0.25f) < std::floor(p / (double)0.25f))
+                b[i >> 6] |= u;
+        }
+    }
     // 圆刺自己那一帧（排在人物之后；穿果冻块时人物深度最前，反过来）
     void spUpd(S &s) const {
         const auto &X = W.spx;
@@ -3322,8 +4163,12 @@ struct LSim {
         uint64_t iv[SPW], nr[SPW];
         spView(s, iv, nr);
         int u = X.nk > 1 ? std::max(0, std::min(X.nk - 1, spK(s) + 4)) * X.nt + t : t;
+        uint64_t a9[SPW], b9[SPW];
+        const bool ck9 = W.skS && s.sk9.ta != X.tc[t];
+        if (ck9)
+            spClk(s, a9, b9);  // 慢动作和人类那一遍不一样了：时钟错开，每颗现算
         for (int w = 0; w < SPW; w++) {
-            uint64_t V = s.sqv[w], C = s.sqc[w], a = X.m5[u][w], b = X.m25[u][w];
+            uint64_t V = s.sqv[w], C = s.sqc[w], a = ck9 ? a9[w] : X.m5[u][w], b = ck9 ? b9[w] : X.m25[u][w];
             s.sqv[w] = ((~V & iv[w]) | (V & ~(b & ~iv[w]))) & X.al[t][w];
             s.sqc[w] = V & ((a & nr[w]) | (~a & C)) & X.al[t][w];
         }  // 看不见：这帧不能碰，进了屏幕下一帧起才查；看得见：0.25 秒一查出没出屏幕，0.05 秒一查离得近不近
@@ -3490,8 +4335,11 @@ struct LSim {
             if (b)
                 moveVx(s, b);
         }  // 翻上边沿的 0.2 秒里浮空块动多少人跟多少
-        if (s.moveX != 0 && s.st != CLIMB && s.st != PICKUP && s.st != RDASH && s.st != SQUASH)
+        if (s.moveX != 0 && s.st != CLIMB && s.st != PICKUP && s.st != RDASH && s.st != SQUASH) {
+            if (s.duck && s.face != s.moveX)
+                s.scaleY = 1.2f;
             s.face = s.moveX;
+        }
         if (in.mx == 0 && in.my == 0) {
             s.aimx = s.face;
             s.aimy = 0;
@@ -3625,6 +4473,8 @@ struct LSim {
             }
         }
         s.scaleY = appr(s.scaleY, 1.f, 1.75f * DT);
+        if (s.hold && s.st != PICKUP && s.pk > 0 && s.pk < 100)
+            pkTw(s);
         if (s.hold) {
             s.tx = s.x + s.cox;
             s.ty = s.y + s.coy + carryY(s) * s.scaleY;
@@ -3640,7 +4490,7 @@ struct LSim {
         for (auto &t : W.nrt)
             if (int h = ph(s); hit(s.x - 4, s.y - h, 8, h, t.r.x, t.r.y, t.r.w, t.r.h))
                 s.rfk = !t.st;
-        if (W.spx.n)
+        if (W.spx.n || W.spx.on)
             spCam(s);
         // 受伤框
         {
@@ -3672,10 +4522,10 @@ struct LSim {
                         else
                             pointBounce(s, g.first, g.second);
                     }  // 水晶之心：冲着撞上才收，不然弹开
-            for (auto &k : W.spikes) {
+            HZ9 if (!no(s, Far::SPK)) for (auto &k : W.spikes) {
                 R r = spk(s, k);
                 if (hit(hx, ht, hw, hh, r.x, r.y, r.w, r.h)) {
-                    bool d = k.dir == 0   ? (s.vy >= 0 && s.y <= r.y + 3)
+                    bool d = k.dir == 0   ? (s.vy >= 0 && ht + hh <= r.y + 3)
                              : k.dir == 1 ? s.vy <= 0
                              : k.dir == 2 ? s.vx >= 0
                                           : s.vx <= 0;
@@ -3696,74 +4546,75 @@ struct LSim {
                 else if (at >= 30 && at < 40)
                     s.mb[at - 30].tr = true;
             };  // 踩到长在平台上的弹簧，会惊动平台
-            for (auto &p0 : W.springs) {
-                if (!p0.use)
-                    continue;
-                Spr p = p0;
-                if (p.at) {
-                    Spike q{{p.x, p.y, 0, 0}, 0, p.at};
-                    R r = spk(s, q);
-                    p.x = r.x;
-                    p.y = r.y;
-                }
-                if (p.o == 0) {
-                    if (hit(hx, ht, hw, hh, p.x - 8, p.y - 6, 16, 6) && s.vy >= 0) {
-                        bool dk = s.duck;
-                        s.duck = false;
-                        moveV(s, p.y - 6 - s.y, false);
-                        refillAllNC(s);
-                        setState(s, NORMAL);
-                        s.grace = 0;
-                        s.varT = 0.2f;
-                        s.autoJ = true;
-                        s.autoT = 0;
-                        s.datk = 0;
-                        s.wsT = 1.2f;
-                        s.wbT = 0;
-                        s.vx = 0;
-                        s.vy = s.varS = -185;
-                        s.duck = dk;
-                        s.scaleY = 1.5f;
-                        if (p0.at >= 200)
-                            fgTrig(s, p0);
-                        else
-                            trg(p0.at);
+            if (!no(s, Far::SPR))
+                for (auto &p0 : W.springs) {
+                    if (!p0.use)
+                        continue;
+                    Spr p = p0;
+                    if (p.at) {
+                        Spike q{{p.x, p.y, 0, 0}, 0, p.at};
+                        R r = spk(s, q);
+                        p.x = r.x;
+                        p.y = r.y;
                     }
-                } else {
-                    float lx = p.o == 1 ? p.x : p.x - 6;
-                    if (hit(hx, ht, hw, hh, lx, p.y - 8, 6, 16)) {
-                        int d = p.o == 1 ? 1 : -1;
-                        if (std::fabs(s.vx) > 240 && sgn(s.vx) == d)
-                            continue;
-                        bool dk = s.duck;
-                        s.duck = false;
-                        moveV(s, std::max(-4.f, std::min(4.f, p.y - s.y)), false);
-                        if (d > 0)
-                            moveH(s, lx + 6 - (s.x - 4), false);
-                        else
-                            moveH(s, lx - (s.x + 4), false);
-                        refillAllNC(s);
-                        setState(s, NORMAL);
-                        s.grace = 0;
-                        s.varT = 0.2f;
-                        s.autoJ = true;
-                        s.autoT = 0;
-                        s.datk = 0;
-                        s.wsT = 1.2f;
-                        s.fmx = d;
-                        s.fmT = 0.3f;
-                        s.wbT = 0;
-                        s.vx = 240.f * d;
-                        s.vy = s.varS = -140;
-                        s.duck = dk;
-                        s.scaleY = 0.5f;
-                        if (p0.at >= 200)
-                            fgTrig(s, p0);
-                        else
-                            trg(p0.at);
+                    if (p.o == 0) {
+                        if (hit(hx, ht, hw, hh, p.x - 8, p.y - 6, 16, 6) && s.vy >= 0) {
+                            bool dk = s.duck;
+                            s.duck = false;
+                            moveV(s, p.y - 6 - s.y, false);
+                            refillAllNC(s);
+                            setState(s, NORMAL);
+                            s.grace = 0;
+                            s.varT = 0.2f;
+                            s.autoJ = true;
+                            s.autoT = 0;
+                            s.datk = 0;
+                            s.wsT = 1.2f;
+                            s.wbT = 0;
+                            s.vx = 0;
+                            s.vy = s.varS = -185;
+                            s.duck = dk;
+                            s.scaleY = 1.5f;
+                            if (p0.at >= 200)
+                                fgTrig(s, p0);
+                            else
+                                trg(p0.at);
+                        }
+                    } else {
+                        float lx = p.o == 1 ? p.x : p.x - 6;
+                        if (hit(hx, ht, hw, hh, lx, p.y - 8, 6, 16)) {
+                            int d = p.o == 1 ? 1 : -1;
+                            if (std::fabs(s.vx) > 240 && sgn(s.vx) == d)
+                                continue;
+                            bool dk = s.duck;
+                            s.duck = false;
+                            moveV(s, std::max(-4.f, std::min(4.f, p.y - s.y)), false);
+                            if (d > 0)
+                                moveH(s, lx + 6 - (s.x - 4), false);
+                            else
+                                moveH(s, lx - (s.x + 4), false);
+                            refillAllNC(s);
+                            setState(s, NORMAL);
+                            s.grace = 0;
+                            s.varT = 0.2f;
+                            s.autoJ = true;
+                            s.autoT = 0;
+                            s.datk = 0;
+                            s.wsT = 1.2f;
+                            s.fmx = d;
+                            s.fmT = 0.3f;
+                            s.wbT = 0;
+                            s.vx = 240.f * d;
+                            s.vy = s.varS = -140;
+                            s.duck = dk;
+                            s.scaleY = 0.5f;
+                            if (p0.at >= 200)
+                                fgTrig(s, p0);
+                            else
+                                trg(p0.at);
+                        }
                     }
                 }
-            }
             if (!W.osT.empty()) {
                 auto &q = W.osT[std::min<size_t>(std::max(s.igt - 1 - s.t0 + W.skOff, 0), W.osT.size() - 1)];
                 if (q.on && q.id != s.snb) {
@@ -3772,7 +4623,7 @@ struct LSim {
                     if (q.st % 10 == 2 && s.y - 2 <= Y - 14 + 6 && hit(hx, ht, hw, hh, q.x - 11, q.y - 11, 28, 6)) {
                         s.snb = (uint8_t)q.id;
                         bounceUp(s, Y - 14 + 2);
-                        s.freeze = 12;
+                        frz(s, 12);
                     } else if (q.st % 10 != 5 && (q.st < 10 || X < s.x + 4) &&
                                (X - nx) * (X - nx) + (Y - ny) * (Y - ny) < 196.f) {
                         die(s);
@@ -3786,13 +4637,16 @@ struct LSim {
                     s.dashes = W.maxDash;
                     s.stam = 110;
                     s.rfT[i] = 2.5f;
-                    s.freeze = 3;
+                    frz(s, 3);
                 }
+            const uint32_t bm9 = far && !W.bump.empty() ? far->bits(far->bm, (int)hx, (int)ht) : 0xffffffffu;
             for (size_t i = 0; i < W.bump.size() && i < 20; i++) {
                 if (s.brF[i]) {
                     s.brF[i]--;
                     continue;
                 }
+                if (!(bm9 >> i & 1))
+                    continue;
                 auto b = W.bAt(i, s.igt - s.t0 - W.bOff + W.trkOff);
                 float nx = std::max(hx, std::min(b.first, hx + hw)), ny = std::max(ht, std::min(b.second, ht + hh)),
                       ex = b.first - nx, ey = b.second - ny;
@@ -3823,7 +4677,7 @@ struct LSim {
                         s.cmT[fr] = 1.f;
                         s.cmI[fr] = (int8_t)i;
                         nw = fr;
-                        s.freeze = 3;
+                        frz(s, 3);
                     }
                 }
                 for (int q = 0; q < 4; q++)
@@ -3835,7 +4689,10 @@ struct LSim {
                         return;
                     }
             }
-            if (!W.skT.empty()) {
+            if (W.skS) {
+                if (skHurt(s))
+                    return;
+            } else if (!W.skT.empty()) {
                 auto &Q = W.skT[std::min<size_t>(std::max(s.igt - 1 - s.t0 + W.skOff, 0), W.skT.size() - 1)];
                 for (size_t i = 0; i < Q.size() && i < 8; i++) {
                     auto &q = Q[i];
@@ -3869,7 +4726,7 @@ struct LSim {
                         s.skb |= 1 << i;
                         s.skq = 0;
                         bounceUp(s, Y - 2);
-                        s.freeze = 9;
+                        frz(s, 9);
                     }
                 }
             }
@@ -3883,13 +4740,15 @@ struct LSim {
                     if (hit(hx, ht, hw, hh, q.x - 6, q.y - 8, 16, 6)) {
                         s.snb = (uint8_t)q.id;
                         bounceUp(s, q.y - 4);
-                        s.freeze = 6;
+                        frz(s, 6);
                     }
                 }
             }  // 雪球：踩头顶弹起
             if (W.pfN)
                 pfHit(s, hx, ht, hw, hh);
             for (size_t g = 0; g < W.fb.size() && g < 10; g++) {
+                if (far && !(far->bits(far->fm, s.x, s.y) >> g & 1))
+                    continue;
                 auto &F = W.fb[g];
                 for (int i = 0; i < F.amt; i++) {
                     if (s.fbB[g] >> i & 1)
@@ -3977,6 +4836,10 @@ struct LSim {
                             s.bsT = W.bhit[s.bhk - 1].t - brow(s);
                     }
                 }
+            }
+            if (W.bmOn && s.st != ATTRACT && shHit(s, hx, ht, hw, hh)) {
+                die(s);
+                return;
             }
             for (size_t i = 0; i < W.boost.size(); i++)
                 if (s.brs[i] <= 0 && s.bcu[i] <= 0 && s.bop != (int)i) {
@@ -4143,6 +5006,10 @@ struct LSim {
     void bossUpd(S &s) const {
         int lt = brow(s);
         const World::BH *h = s.bhk > 0 && s.bhk <= (int)W.bhit.size() ? &W.bhit[s.bhk - 1] : nullptr;
+        if (s.bhk < (int)W.bhit.size() && s.st != ATTRACT && s.st != DUM && lt + s.bsP >= W.bhit[s.bhk].t) {
+            die(s);
+            return;
+        }  // 人类这一帧碰到首领（巴德琳弹射）了，自己没碰到：表里首领照样飞走，后面全是假的，也合并不回去，早剪掉
         if (s.st == ATTRACT && s.atP) {
             bool at = (float)s.x + s.rx == (float)s.atx && (float)s.y + s.ry == (float)s.aty, go = false;
             if (s.atP == 3)
@@ -4170,7 +5037,7 @@ struct LSim {
                 s.dcd = 0.28f;
                 s.laOn = false;
                 setState(s, LAUNCH);
-                s.freeze = 6;
+                frz(s, 6);
                 s.bsP = h ? h->p - lt : 0;
             }
         }
@@ -4234,6 +5101,171 @@ struct LSim {
                         }
                     }
         }
+    }
+    // 首领的激光和子弹：什么时候起手、锁死、射出来只看首领到位多久，照 bmT、shT；躲人的偏移、激光方向、子弹往哪飞跟着自己的路线算
+    mutable int bmP = 0;
+    mutable float bmX = 0, bmY = 0, bmS = 0;  // 这一帧激光走到哪一步、从哪射出来、首领左右缩放
+    float bmCy(const S &s) const { return s.y - (s.st == STAR ? 6 : s.duck ? 3 : 5.5f); }
+    void bmAim(S &s, const World::BP &b) const {
+        float dx = s.x - b.x - s.bqx / 512.f, dy = bmCy(s) - (b.y - 20 + s.bqy / 512.f),
+              l = std::sqrt(dx * dx + dy * dy);
+        int n = (float)s.y <= b.y + 16 ? 1 : -1;
+        if ((float)s.x >= b.x)
+            n = -n;
+        float k = l > 0 ? 100.f * n / l : 0, vx = dx - dy * k, vy = dy + dx * k;
+        if (vx == 0 && vy == 0)
+            vx = 1;
+        norm2(vx, vy, 1, s.bux, s.buy);
+    }  // 起手：对准人再偏 100 像素
+    bool shHit(S &s, float hx, float ht, float hw,
+               float hh) const {  // 子弹 4×4，位置是上一帧末的；飞出来 0.15 秒内碰到只是散掉
+        int r = brow(s) - 1 + s.bsP;
+        if (r < 0 || r >= (int)W.bmT.size())
+            return false;
+        const auto &b = W.bossT[r];
+        for (int i = W.bmT[r].a; i < W.bmT[r].b; i++) {
+            const auto &q = W.shT[i];
+            if (q.st < 5 || (s.shD >> q.k & 1))
+                continue;
+            const auto &h = s.sh[q.k];
+            const float u = h.dx / 32767.f, v = h.dy / 32767.f;
+            if (!hit(hx, ht, hw, hh, b.x + h.x / 512.f + u * q.d - v * q.w - 2,
+                     b.y + h.y / 512.f + v * q.d + u * q.w - 2, 4, 4))
+                continue;
+            if (q.st == 6)
+                return true;
+            s.shD |= 1 << q.k;
+        }
+        return false;
+    }
+    // 首领自己那一帧（人之后）：先出手，再摆动、躲人（离人 88 像素以内往外躲，最多 12 像素，每秒 40）、转身
+    void bmBoss(S &s) const {
+        int r = brow(s) + s.bsP, n = (int)W.bmT.size();
+        const bool in = r >= 0 && r < n;
+        bmP = in ? W.bmT[r].ph : 0;
+        const auto &b = W.bossT[std::min<size_t>(std::max(0, r), W.bossT.size() - 1)];
+        float px = s.bax, py = s.bay;
+        if (s.bfw < 40)
+            s.bfw++;
+        if (s.st == ATTRACT || !b.on) {
+            if (s.st == ATTRACT && !s.atN && bmP > 1) {
+                appr2(s.bqx / 512.f, s.bqy / 512.f, 0, 0, 12.f * DT, bmX, bmY);
+                bmX += b.x;
+                bmY += b.y - 20;
+            } else
+                bmP = 0;
+            s.bax = s.bay = 0;
+            s.bmL = s.shL = 0;
+            return;
+        }  // 碰到首领：这一帧激光还在，下一帧才没
+        if (bmP == 1)
+            bmAim(s, b);
+        if (in)
+            for (int i = W.bmT[r].a; i < W.bmT[r].b; i++) {
+                const auto &q = W.shT[i];
+                if (q.st > 2)
+                    continue;
+                auto &h = s.sh[q.k];
+                if (q.st == 2)
+                    h = s.sh[(q.k + 3) & 3];
+                else {
+                    float u, v;
+                    norm2(s.x - b.x, bmCy(s) - (b.y - 6), 32767.f, u, v);
+                    auto e = [](float d, float c) {
+                        float k = std::ldexp(1.6666667f, 23 - std::ilogb(std::max(1.f, std::fabs(c))));
+                        return (int16_t)rnd(rnd(d / 32767.f * k) / k * 32767.f);
+                    };
+                    h.dx = e(u, b.x);
+                    h.dy = e(v, b.y);
+                } /* 坐标大，每帧加上去的零头会被舍掉一点 */
+                s.shD &= ~(1 << q.k);
+            }
+        if (in) {
+            px += W.bmT[r].sx;
+            py += W.bmT[r].sy;
+        }
+        s.bqx = (int16_t)rnd(px * 512);
+        s.bqy = (int16_t)rnd(py * 512);
+        bmX = b.x + px;
+        bmY = b.y - 20 + py;
+        s.bmL = in && W.bmT[r].nr && ((bmP > 0 && bmP < 4) || (bmP == 4 && r + 1 < n && W.bmT[r + 1].ph == 4));
+        bmS = s.bfc;
+        if (s.bfw < 37) {
+            float a = (s.bfw - 1) * 0.0166667f;
+            bmS *= 1.f + 0.2f * (float)std::cos(18.849556 * a) * std::max(0.f, 1.f - a / 0.6f);
+        }
+        if (r > 0 && r < (int)W.bossT.size() && !W.bossT[r - 1].on)
+            s.bfc = s.x > b.x ? 1 : -1;
+        if (s.bfc < 0 ? s.x > b.x + 20 : s.x < b.x - 20) {
+            s.bfc = -s.bfc;
+            s.bfw = 0;
+        }
+        float dx = b.x - s.x, dy = b.y - 6 - bmCy(s), l = std::sqrt(dx * dx + dy * dy),
+              v = std::max(0.f, std::min(1.f, (l - 32.f) / 56.f)) * -12.f + 12.f, tx = 0, ty = 0;
+        if (v > 0)
+            norm2(dx, dy, v, tx, ty);
+        appr2(s.bax, s.bay, tx, ty, 40.f * DT, s.bax, s.bay);
+    }
+    // 激光、子弹自己那一帧（深度 -1000000，排在所有东西后面）：激光前 0.9 秒跟着人的中心转，每秒 200 像素；有伤害那 0.12 秒三条平行线碰到人就死
+    static int sect(float x, float y, float w, float h, float px, float py) {
+        return (px < x ? 1 : px >= x + w ? 2 : 0) | (py < y ? 4 : py >= y + h ? 8 : 0);
+    }
+    static bool bmLn(float ax, float ay, float bx, float by, float cx, float cy, float dx, float dy) {
+        float px = bx - ax, py = by - ay, qx = dx - cx, qy = dy - cy, n = px * qy - py * qx;
+        if (n == 0)
+            return false;
+        float rx = cx - ax, ry = cy - ay, u = (rx * qy - ry * qx) / n, v = (rx * py - ry * px) / n;
+        return u >= 0 && u <= 1 && v >= 0 && v <= 1;
+    }
+    static bool lnHit(float x, float y, float w, float h, float ax, float ay, float bx, float by) {
+        int p = sect(x, y, w, h, ax, ay), q = sect(x, y, w, h, bx, by);
+        if (!p || !q)
+            return true;
+        if (p & q)
+            return false;
+        p |= q;
+        return ((p & 4) && bmLn(x, y, x + w, y, ax, ay, bx, by)) ||
+               ((p & 8) && bmLn(x, y + h, x + w, y + h, ax, ay, bx, by)) ||
+               ((p & 1) && bmLn(x, y, x, y + h, ax, ay, bx, by)) ||
+               ((p & 2) && bmLn(x + w, y, x + w, y + h, ax, ay, bx, by));
+    }
+    void bmUpd(S &s) const {
+        if (int r = brow(s) + s.bsP; s.st != ATTRACT && r >= 0 && r < (int)W.bmT.size()) {
+            s.shL = 0;
+            for (int i = W.bmT[r].a; i < W.bmT[r].b; i++) {
+                const auto &q = W.shT[i];
+                if (q.st == 4) {
+                    const auto &b = W.bossT[r];
+                    auto &h = s.sh[q.k];
+                    h.x = (int16_t)rnd((bmX - b.x + 6.f * bmS) * 512.f);
+                    h.y = (int16_t)rnd((bmY - b.y + 16.f) * 512.f);
+                }
+                if (q.nr && !(s.shD >> q.k & 1))
+                    s.shL |= 1 << q.k;
+            }
+        }
+        if (bmP == 2) {
+            float dx = s.x - bmX, dy = bmCy(s) - bmY;
+            if (dx == 0 && dy == 0)
+                return;
+            float t = std::max(0.f, std::min(2000.f, dx * s.bux + dy * s.buy)), qx, qy;
+            appr2(s.bux * t, s.buy * t, dx, dy, 200.f * DT, qx, qy);
+            if (qx == 0 && qy == 0)
+                qx = 1;
+            norm2(qx, qy, 1, s.bux, s.buy);
+            return;
+        }
+        if (bmP != 4)
+            return;
+        const bool z = s.st == STAR;
+        float w = 8, h = z ? 8 : ph(s), x = s.x - 4, y = z ? s.y - 10 : s.y - h, ax = bmX + s.bux * 12.f,
+              ay = bmY + s.buy * 12.f, bx = bmX + s.bux * 2000.f, by = bmY + s.buy * 2000.f, nx = -s.buy * 2.f,
+              ny = s.bux * 2.f;
+        for (int k = -1; k <= 1; k++)
+            if (lnHit(x, y, w, h, ax + nx * k, ay + ny * k, bx + nx * k, by + ny * k)) {
+                die(s);
+                return;
+            }
     }
     // 碰到首领：被吸过去
     int attUpd(S &s) const {
@@ -4309,14 +5341,14 @@ struct LSim {
             }
         } else if (jumpP(s) && canUn(s)) {
             if (wjc(s, 1)) {
-                if (s.face == 1 && in.gc && s.stam > 0 && !s.hold)
+                if (s.face == 1 && in.gc && s.stam > 0 && !s.hold && !cbk(s, 3, 0, false))
                     climbJump(s);
                 else
                     wallJump(s, -1);
                 return NORMAL;
             }
             if (wjc(s, -1)) {
-                if (s.face == -1 && in.gc && s.stam > 0 && !s.hold)
+                if (s.face == -1 && in.gc && s.stam > 0 && !s.hold && !cbk(s, -3, 0, false))
                     climbJump(s);
                 else
                     wallJump(s, 1);
@@ -4333,12 +5365,12 @@ struct LSim {
             if (s.og)
                 jump(s);
             else if (wjc(s, 1)) {
-                if (s.face == 1 && in.gc && s.stam > 0 && !s.hold)
+                if (s.face == 1 && in.gc && s.stam > 0 && !s.hold && !cbk(s, 3, 0, false))
                     climbJump(s);
                 else
                     wallJump(s, -1);
             } else if (wjc(s, -1)) {
-                if (s.face == -1 && in.gc && s.stam > 0 && !s.hold)
+                if (s.face == -1 && in.gc && s.stam > 0 && !s.hold && !cbk(s, -3, 0, false))
                     climbJump(s);
                 else
                     wallJump(s, 1);
@@ -5309,7 +6341,9 @@ struct LSim {
                 }
             }
         }
-        if (!W.skT.empty())
+        if (W.skS)
+            skTheo(s);
+        else if (!W.skT.empty())
             thSeek(s);
         for (size_t i = 0; i < W.sw.size(); i++)
             if (!(s.swOn >> i & 1) && hit(s.tx - 4, s.ty - 10, 8, 10, W.sw[i].first - 10, W.sw[i].second - 10, 20, 20))
@@ -5317,14 +6351,17 @@ struct LSim {
         if (!s.hold && s.tvx * s.tvx + s.tvy * s.tvy < 1e-4f && s.tclx == 0 && s.tcly == 0 && s.tllx == 0 &&
             s.tlly == 0 && std::fabs(s.tpx - s.tx - s.trx) + std::fabs(s.tpy - s.ty - s.try_) < 0.01f &&
             thGr(s, s.tx, s.ty))
-            for (auto &p : W.spin)
-                if (World::spinHit(p.first, p.second, s.tx - 4, s.ty - 10, 8, 10)) {
+            for (size_t i = 0; i < W.spin.size(); i++)
+                if (auto &p = W.spin[i]; World::spinHit(p.first, p.second, s.tx - 4, s.ty - 10, 8, 10) &&
+                                         spOn(s, (int)i, s.igt) && std::fabs(p.first - s.x) < 128 &&
+                                         std::fabs(p.second - s.y) < 128) {
                     int n = sgn(s.tx - p.first);
                     if (!n)
                         n = 1;
                     s.tvx = n * 120.f;
                     s.tvy = -30;
-                }
+                    break;
+                }  // 弹过一次就有速度了，后面的刺不再管
     }
     // ---- 手里的东西（西奥、水母共用）：Player.NormalUpdate 里 Holding != null 那一段，UpdateCarry，Throw / Drop
     void dropHeld(S &s, float fx) const {
@@ -5348,6 +6385,7 @@ struct LSim {
         if (!s.duck && s.og && in.my == 1 && s.vy >= 0 && !s.hcd) {
             dropHeld(s, 0);
             s.duck = true;
+            s.scaleY = 0.6f;
         } else if (s.og && s.duck && s.vy >= 0) {
             if (canUn(s))
                 s.duck = false;
@@ -5383,6 +6421,24 @@ struct LSim {
         }
         return a == 1 ? RN[s.caF] : a == 2 ? ID[s.caF] : a == 3 ? -3.f : a == 4 ? -1.f : 0.f;
     }
+    RARE9 bool thWig(S &s, float zx, float zy, const R &p, long long sk) const {
+        for (int k = 0; k < 2; k++)
+            for (int i = 0; i <= 3; i++)
+                for (int j = 0; j <= 3; j++) {
+                    if (!i && !j)
+                        continue;
+                    for (int a = 1; a >= -1; a -= 2)
+                        for (int b = 1; b >= -1; b -= 2) {
+                            const float x = (k ? zx : s.tx) + i * a, y = (k ? zy : s.ty) + j * b;
+                            if (thSol(s, x, y, sk) || hit(x - 4, y - 10, 8, 10, p.x, p.y, p.w, p.h))
+                                continue;
+                            s.tx = x;
+                            s.ty = y;
+                            return true;
+                        }
+                }
+        return false;
+    }  // 被挤住：三像素以内有空就挪过去（TrySquishWiggle），没有才碎
     // 平台走 (mx,my) 时带着、推着没被拿着的西奥走（竖速不是 0 时不算站在上面）
     void thPush(S &s, float X, float Y, float w, float hh, float lx, float ly, long long sk, int mx, int my) const {
         bool pr = s.tvy == 0 && hit(s.tx - 4, s.ty - 9, 8, 10, X, Y, w, hh),
@@ -5394,10 +6450,11 @@ struct LSim {
                 : my ? my
                      : mx,
             d = m > 0 ? 1 : -1;
+        const float zx = s.tx + (my ? 0 : m), zy = s.ty + (my ? m : 0);
         while (m) {
             if (thSol(s, s.tx + (my ? 0 : d), s.ty + (my ? d : 0), sk) || (my && d > 0 && thJt(s))) {
                 (my ? s.try_ : s.trx) = 0;
-                if (in)
+                if (in && !thWig(s, zx, zy, {X + mx, Y + my, w, hh}, sk))
                     die(s);
                 break;
             }
@@ -5447,7 +6504,7 @@ struct LSim {
             s.thk = 0;
     }
     // ---- 冲刺开关（DashSwitch）：冲进去、西奥砸进去、抱着东西踩上去，都会一下缩进去 8 像素，踩着的跟着；空手踩着慢慢陷 2 像素
-    void dswPress(S &s, int i) const {
+    void dswPress(S &s, int i, bool upd = false) const {
         auto &B = W.dsw[i];
         int o = s.dsm >> (2 * i) & 3, X = (int)B.r.x, Y = (int)B.r.y + o, mx = 8 * B.dx, my = B.dy ? 8 * B.dy - o : 0;
         s.dsp |= 1 << i;
@@ -5457,6 +6514,8 @@ struct LSim {
             s.dso = s.dsv = 0;
         }
         plat(s, X, Y, B.r.w, B.r.h, mx / DT, my / DT, 0, mx, my);
+        if (W.gtOn)
+            swGate(s, i, upd);
     }
     void dswUpd(S &s) const {
         int h = ph(s);
@@ -5467,7 +6526,7 @@ struct LSim {
             int o = s.dsm >> (2 * i) & 3;
             bool on = hit(s.x - 4, s.y - h, 8, h, B.r.x, B.r.y + o - 1, B.r.w, B.r.h);
             if (on && s.hold) {
-                dswPress(s, i);
+                dswPress(s, i, true);
                 if (s.dead)
                     return;
                 continue;
@@ -5483,7 +6542,8 @@ struct LSim {
                 s.dsv = appr(std::max(s.dsv, 0.f), 70.f, 200.f * DT);
             else
                 s.dsv = appr(std::min(s.dsv, 0.f), -150.f, 200.f * DT);
-            float t = appr(s.dso, on ? 2.f : 0.f, std::fabs(s.dsv) * DT), ly = (t - s.dso) / DT;
+            float t = appr(B.r.y + s.dso, B.r.y + (on ? 2.f : 0.f), nf(std::fabs(s.dsv) * DT)) - B.r.y,
+                  ly = (t - s.dso) / DT; /* 加上开关的高度再算：游戏里存的是绝对位置，末几位跟着变 */
             s.dso = t;
             int n = o + rnd(t - o);
             if (n != o) {
@@ -5503,6 +6563,8 @@ struct LSim {
         if (W.dsw.empty())
             return;
         float x = s.tx + dx - 4, y = s.ty + dy - 10;
+        if (W.tile((int)x, (int)y, (int)x + 8, (int)y + 10))
+            return;
         for (size_t i = 0; i < W.dsw.size(); i++)
             if (!(s.dsp >> i & 1) && W.dsw[i].dx == dx && W.dsw[i].dy == dy &&
                 hit(x, y, 8, 10, W.dsw[i].r.x, W.dsw[i].r.y + (s.dsm >> (2 * i) & 3), W.dsw[i].r.w, W.dsw[i].r.h)) {
@@ -5808,6 +6870,12 @@ struct LSim {
     void gates(S &s) const {
         for (size_t i = 0; i < W.gates.size(); i++) {
             auto &g = s.g[i];
+            if (W.gates[i].type > 2) {
+                gtUpd(s, (int)i);
+                if (s.dead)
+                    return;
+                continue;
+            }
             if (W.gates[i].type == 1) {
                 if (g.open)
                     continue;
@@ -6215,7 +7283,7 @@ struct LSim {
         tsNw = n;
         uint32_t dn = 0;  // dn：处理过的；处理完一块才让别的块看到它的新位置
         for (int ps = 0; ps < 2; ps++)
-            for (size_t i = 0; i < W.tsb.size(); i++) {
+            for (size_t i = 0; i < W.tsK(); i++) {
                 if ((dn >> i & 1) || B[i].pre != pre || (!B[i].on && !A[i].on))
                     continue;
                 int X = A[i].x, Y = A[i].y, dx = B[i].x - X, dy = B[i].y - Y;
@@ -6263,10 +7331,41 @@ struct LSim {
                     return;
             }
     }
+    // 锁着的方块（1）、水晶之心大门（2）：人走近了才开始开，之后走法定死。比人类早 k 帧走近，整张表就提前 k 帧；还没走近就停在开始前那一行。
+    // 锁还要等钥匙自己的动画转到某一张，等多久看走近那一刻动画在哪：seek.py 的 lockshift 按帧算好放在 trS
+    RARE9 bool trHit(const S &s) const {
+        if (W.trK == 2)
+            return std::fabs((float)s.x - W.trX) < 80.f && (float)s.x < W.trX;
+        const bool z = s.st == STAR;
+        const float x = z ? s.x - 3 : s.x - 4,
+                    y = z        ? s.y - 9
+                        : s.duck ? s.y - 6
+                                 : s.y - 11,
+                    w = z ? 6 : 8,
+                    h = z        ? 6
+                        : s.duck ? 4
+                                 : 9,
+                    a = W.trX - std::max(x, std::min(W.trX, x + w)), b = W.trY - std::max(y, std::min(W.trY, y + h));
+        if (a * a + b * b >= 3600.f || grLine((float)s.x, hcY(s), W.trX, W.trY))
+            return false;
+        bool r = false;
+        skSol(s, [&](float X, float Y, float w9, float h9) {
+            if (X != W.trX - 16 || Y != W.trY - 16)
+                r = r || rcLine(X, Y, w9, h9, (float)s.x, hcY(s), W.trX, W.trY);
+        });
+        return !r;
+    }
     void tsUpd(S &s) const {
         if (W.tsT.empty())
             return;
-        int n = std::min<int>(std::max(s.igt - s.t0 + W.tsOff + s.bsT, 0), (int)W.tsT.size() - 1),
+        if (W.trK && !s.bhk && trHit(s)) {
+            const int k = W.trR - (s.igt + W.tsOff), n = (int)W.trS.size() / 2;
+            s.bhk = 1;
+            s.bsT = (int16_t)((std::abs(k) <= n && n ? W.trS[n - k] : k) + s.t0);
+        }
+        int n = std::min<int>(
+                std::max(W.trK && !s.bhk ? std::min(s.igt - s.t0 + W.tsOff, W.trR) : s.igt - s.t0 + W.tsOff + s.bsT, 0),
+                (int)W.tsT.size() - 1),
             o = std::max<int>(0, std::min<int>(s.tsi, (int)W.tsT.size() - 1));
         if (n == o)
             return;
@@ -6321,7 +7420,36 @@ struct LSim {
             oy = g.oy;
         }
     }
+    static uint64_t fgOdd(const S &s) {
+        uint64_t d = s.fgm;
+        if (s.fgc >= 0)
+            d |= 1ULL << s.fgc;
+        for (auto &f : s.fgl)
+            if (f.i >= 0)
+                d |= 1ULL << f.i;
+        return d;
+    }  // 哪几块不跟着整组的偏移走
     int fgHit(const S &s, float x, float y, float w, float h, bool skc) const {
+        if (far && !far->fb.empty()) {
+            const uint64_t d = fgOdd(s);
+            for (int gi = 0; gi < W.fgN; gi++) {
+                const auto &q = far->fb[gi];
+                const auto &g = s.fg[gi];
+                if (!(d & q.m) && !(x + w > q.l + g.ox && x < q.r + g.ox && y + h > q.t + g.oy && y < q.b + g.oy))
+                    continue;
+                for (int i = W.fgr[gi].first; i < W.fgr[gi].second; i++) {
+                    auto &p = W.fgp[i];
+                    if (p.jt || (skc && i == s.fgc))
+                        continue;
+                    int ox = g.ox, oy = g.oy;
+                    if (d & q.m)
+                        fgOff(s, i, ox, oy);
+                    if (hit(x, y, w, h, p.r.x + ox, p.r.y + oy, p.r.w, p.r.h))
+                        return i;
+                }
+            }
+            return -1;
+        }
         for (size_t i = 0; i < W.fgp.size(); i++) {
             auto &p = W.fgp[i];
             if (p.jt || (skc && (int)i == s.fgc))
@@ -6379,6 +7507,29 @@ struct LSim {
               e = (float)((0.0 - (double)(float)std::cos(3.14159265358979323846 * (double)g.yl)) / 2.0 + 0.5);
         return 12.0 * (double)e + (double)num + (double)vy;
     }
+    struct Memo {
+        uint32_t k = 0xffffffffu;
+        float v = 0;
+    };
+    mutable Memo mS[64], mC[64];  // 正弦余弦：同一层里相位就那么几个，算过的记着（按原数的每一位认）
+    template <class F>
+    static float memo(Memo *m, float x, F f) {
+        uint32_t u;
+        std::memcpy(&u, &x, 4);
+        Memo &q = m[(u * 2654435769u) >> 26];
+        if (q.k != u) {
+            q.v = f(x);
+            q.k = u;
+        }
+        return q.v;
+    }
+    double fgYm(const S::FG &g, float vy) const {
+        float num = memo(mS, g.sw, [](float q) { return (float)(4.0 * std::sin((double)q)); }),
+              e = memo(mC, g.yl, [](float q) {
+                  return (float)((0.0 - (double)(float)std::cos(3.14159265358979323846 * (double)q)) / 2.0 + 0.5);
+              });
+        return 12.0 * (double)e + (double)num + (double)vy;
+    }
     static float fgV(const S::FG &g) {
         float q = (float)((double)g.de * (double)g.de);
         return q <= 0.5f ? q * 2.f : 1.f - (q - 0.5f) * 2.f;
@@ -6394,8 +7545,14 @@ struct LSim {
                 fgOff(s, i, ox, oy);
                 return p.jt ? jtRide(s, p.r.x + ox, p.r.y + oy, p.r.w) : ride(s, p.r.x + ox, p.r.y + oy, p.r.w, p.r.h);
             };
-            for (int i = a; i < b && !on; i++)
-                on = rd(i);
+            if (far && !far->fb.empty() && !(fgOdd(s) & far->fb[gi].m) && [&] {
+                    const auto &q = far->fb[gi];
+                    return s.x + 12 <= q.l2 + g.ox || s.x - 12 >= q.r2 + g.ox || s.y + 4 <= q.t2 + g.oy ||
+                           s.y - 16 >= q.b2 + g.oy;
+                }()) {
+            } else /* 人离这一组的外框还远：没人踩 */
+                for (int i = a; i < b && !on; i++)
+                    on = rd(i);
             bool star = W.fgp[a].t == 1;
             if (on)
                 g.sk = star ? 0.1f : 0.3f;
@@ -6406,7 +7563,7 @@ struct LSim {
                 g.sw += DT;
             g.de = appr(g.de, 0.f, DT * 1.5f);
             float yo = fgV(g), vx = yo * g.dx * 8.f;
-            double ny = fgY(g, yo * g.dy * 8.f);
+            double ny = fgYm(g, yo * g.dy * 8.f);
             int nox = g.ox + rnd((float)((double)(W.fgp[a].r.x + vx) - (double)(W.fgp[a].r.x + g.ox))),
                 noy = g.oy + rnd((float)((double)(float)((double)W.fgp[a].r.y + ny) - (double)(W.fgp[a].r.y + g.oy)));
             bool lag = false;
@@ -6760,8 +7917,18 @@ struct LSim {
                     explode(s, X, Y, true);
             }
     }
+#include "seek.inc"
+    void setDT(const S &s) const {
+        if (W.skS)
+            DT = skDT(s);
+        else if (!W.dts.empty()) {
+            int q = brow(s) + s.bsP;
+            DT = q >= 0 && q < (int)W.dts.size() ? W.dts[q] : 0.0166667f;
+        }
+    }  // 有慢动作的房间：这个状态下一帧有多长
     void step(S &s, const In &in0) const {
         cur = in0;
+        setDT(s);  // 这一帧多长要先定：按键缓冲也按它减
         s.jb = in0.jp ? 0.08f : in0.jc ? s.jb - DT : 0;
         s.xb = in0.xp ? 0.08f : in0.xc ? s.xb - DT : 0;
         s.zb = in0.zp ? 0.08f : in0.zc ? s.zb - DT : 0;
@@ -6775,36 +7942,47 @@ struct LSim {
             s.igt++;
             return;
         }  // 暂停：计时走，人和机关都不动
-        if (!W.dts.empty()) {
-            int q = brow(s) + s.bsP;
-            DT = q >= 0 && q < (int)W.dts.size() ? W.dts[q] : 0.0166667f;
-        }
+        if (W.skS)
+            s.sk9.ta += DT;
         s.igt++;
         struct Fz {
             S &s;
             const World &W;
             int8_t p;
+            const LSim &m;
             ~Fz() {
                 if (p)
                     s.freeze = std::max<int8_t>(s.freeze, 3);
                 if (!W.xfz.empty()) {
                     int t = s.igt - s.t0;
-                    if (t > 0 && t < (int)W.xfz.size() && W.xfz[t] > s.freeze)
+                    if (t > 0 && t < (int)W.xfz.size() && W.xfz[t] > s.freeze) {
+                        if (W.casN)
+                            m.casAdv(s, (W.xfz[t] - s.freeze) * DT);
                         s.freeze = W.xfz[t];
+                    }
                 }
             }
-        } fz{s, W, s.pfz};
+        } fz{s, W, s.pfz, *this};
         s.pfz = 0;
+        const uint16_t cL = W.casN ? s.cs.on & s.cs.low : 0, cH = W.casN ? s.cs.on & (uint16_t)~s.cs.low : 0;
+        if (W.casN) {
+            if (fz.p)
+                frz(s, 3);
+            casOff(s);
+            if (s.dead)
+                return;
+        }
         if (W.tsPre && s.tsi > 0 && s.tsi < (int)W.tsT.size()) {
             tsMv(s, s.tsi - 1, s.tsi, true);
             if (s.dead)
                 return;
         }
-        if (s.th) {
+        const bool th9 = s.th && s.hold && s.gh < 0 && s.st == PICKUP && s.pk == 1;
+        if (s.th && !th9) {
             theo(s);
             if (s.dead)
                 return;
-        }
+        }  // th9：刚抓起来的下一帧，西奥的深度是 -1，排到人物和慢动作后面
         if (W.dynW && !W.windLate)
             windStep(s);
         if (!W.dynW && !W.wts.empty() && W.wtx != 0) {
@@ -6823,6 +8001,16 @@ struct LSim {
                 s.pfz = 0;
         }
         const bool dr0 = s.st == DREAM && !W.tsb.empty();
+        if (W.casN) {
+            casUpd(s, cL);
+            if (!s.dead && (dr0 || s.cs.fl & 2))
+                casMgr(s);
+            if (!s.dead && dr0)
+                casUpd(s, cH);
+            if (s.dead)
+                return;
+        }
+        const bool cM = W.casN && !dr0 && !(s.cs.fl & 2);
         if (dr0) {
             tsUpd(s);
             if (s.dead)
@@ -6831,16 +8019,62 @@ struct LSim {
         bool dz = s.st == DREAM;
         if (W.spx.n && dz)
             spUpd(s);
+        if (W.skS && W.skPre)
+            skCtl(s);
         if (W.fbPre)
             fbUpd(s);
         player(s);
         if (s.dead)
             return;
+        if (W.casN) {
+            if (cM)
+                casMgr(s);
+            if (s.dead)
+                return;
+            if (dr0 && s.st != DREAM)
+                s.cs.fl |= 2;
+        }
+        if (W.skS && !W.skPre)
+            skCtl(s);
+        if (th9) {
+            theo(s);
+            if (s.dead)
+                return;
+        }
+        if (W.skS) {
+            skStep(s);
+            if (s.dead)
+                return;
+        }
         if (!W.fbPre)
             fbUpd(s);
         const int8_t st9 = s.st;
         if (s.exit >= 3 && s.st != RDASH && s.st != 10 && s.st != STAR)
             s.st = NORMAL;  // 上下换房那一帧先变回普通状态，风才吹得动
+#ifndef CHKSC
+        if (far && far->idle) {
+            s.st = st9;
+            return;
+        }  // 这间房里人走完以后没有别的要更新
+#else
+        struct Idle {
+            const S &s;
+            bool on;
+            int8_t st;
+            char b[sizeof(S)];
+            Idle(const S &q, bool o, int8_t t) : s(q), on(o), st(t) {
+                if (o)
+                    std::memcpy(b, &q, sizeof(S));
+            }
+            ~Idle() {
+                if (!on)
+                    return;
+                std::memcpy(b + offsetof(S, st), &st, 1);
+                if (std::memcmp(b, &s, sizeof(S)))
+                    bad9("idle");
+            }
+        } id9{s, far && far->idle, st9};
+#endif
         if (W.dynW && !W.wts.empty()) {
             int h = ph(s);
             for (auto &t : W.wts)
@@ -6875,6 +8109,11 @@ struct LSim {
         if (W.dynW && W.windLate)
             windStep(s);
         s.st = st9;
+        if (W.casN && !dr0) {
+            casUpd(s, cH);
+            if (s.dead)
+                return;
+        }  // 深度 -10：排在风、太空房上下接通之后
         if (!W.exb.empty() && s.exb != 0xff) {
             int h = ph(s);
             for (size_t i = 0; i < W.exb.size(); i++)
@@ -6888,17 +8127,27 @@ struct LSim {
             if (s.dead)
                 return;
         }
-        if (s.skq)
-            skUpd(s);
-        if (!W.skT.empty())
-            skBoom(s);
+        if (!W.skS) {
+            if (s.skq)
+                skUpd(s);
+            if (!W.skT.empty())
+                skBoom(s);
+            for (auto &z : W.dbT)
+                if (brow(s) >= z.second)
+                    s.dbx |= 1 << z.first;
+        }
         if (!W.look.empty())
             lookUpd(s);
-        for (auto &z : W.swX)
-            if (!(s.swOn >> z.first & 1) && brow(s) >= z.second)
-                swOn(s, z.first);  // 人类那一遍里不是人碰亮的开关（追踪怪、西奥碰的）：到时间就亮
+        if (!W.skS)
+            for (auto &z : W.swX)
+                if (!(s.swOn >> z.first & 1) && brow(s) >= z.second)
+                    swOn(s, z.first);  // 人类那一遍里不是人碰亮的开关（追踪怪、西奥碰的）：到时间就亮
         if (!W.bossT.empty() || !W.bbT.empty())
             bossUpd(s);
+        if (s.dead)
+            return;
+        if (W.bmOn)
+            bmBoss(s);
         if (!W.tsb.empty() && !dr0) {
             tsUpd(s);
             if (s.dead)
@@ -6955,6 +8204,8 @@ struct LSim {
             kevUpd(s);
         if (!s.dead && !W.flb.empty())
             flUpd(s);
+        if (W.bmOn && !s.dead)
+            bmUpd(s);
     }
 };
 }  // namespace lite

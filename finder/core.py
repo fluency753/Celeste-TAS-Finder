@@ -1,6 +1,6 @@
 """底层：模拟器进程、按键展开、读人类路线、存检查点、换字段。路径都在 paths.py。"""
 
-import json, os, re, subprocess, tempfile, itertools, hashlib
+import json, os, re, subprocess, tempfile, itertools, hashlib, atexit
 from paths import ROOT, SIM, MAPS, STARTS, DATA, WORK, FP, CHAPTERS
 
 T = 170000  # 计时的一帧
@@ -10,39 +10,141 @@ for l in open(CHAPTERS, encoding='utf-8'):
     if len(f) >= 6:
         CH[f[0]] = dict(tas=f'{DATA}/tas/{f[1]}', start=f'{STARTS}/{f[2]}.json', line=f[3], sid=f[4], side=f[5])
 TOL = {'6A'}  # 这一章的人类路线里有保存退出，不能一死就停
+KEEP = int(os.environ.get('SIM_KEEP', 2))  # 用完的模拟器留几个接着用：新开一个要重新热身，很慢
+WHOLE = WORK + '/whole'  # 整份稿子放一遍的结果记在这里
+_idle = []  # 留着的模拟器
+_ck = set()  # 我们自己写出来的检查点
+_wk = {}
+
+
+def _spawn():
+    return subprocess.Popen(
+        [SIM, 'serve'],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=dict(os.environ, DOTNET_EnableDiagnostics='0', CELESTE_SIM_MAPS=MAPS, DOTNET_gcServer='0'),
+    )
+
+
+def _end(p):
+    try:
+        p.stdin.close()
+        p.wait(10)
+    except Exception:
+        p.kill()
+
+
+def _forget():  # 分出来的子进程：父进程留着的模拟器不归我用，只关掉手里这一份管道
+    for p in _idle:
+        for f in (p.stdin, p.stdout):
+            try:
+                f.close()
+            except Exception:
+                pass
+    _idle.clear()
+
+
+os.register_at_fork(after_in_child=_forget)
+atexit.register(lambda: [_end(_idle.pop()) for _ in range(len(_idle))])
+
+
+def _whole(st, q):
+    """每个任务开头都要从起点把整份稿子放一遍，结果又都一样：同一个起点、同一份稿子、同一个模拟器只放一次，记在 WHOLE 里。
+    返回记在哪个文件；不是这种问法就返回 None"""
+    if (
+        st in _ck
+        or 'inputs' not in q
+        or set(q) - {'inputs', 'stop_on_death', 'stop_on_room', 'stop_on_cutscene', 'time'}
+    ):
+        return None
+    if st not in _wk:
+        _wk[st] = json.dumps(
+            [
+                [p, os.stat(p).st_size, os.stat(p).st_mtime_ns]
+                for p in (SIM, os.path.join(os.path.dirname(SIM), 'celeste-sim.dll'), os.path.abspath(st))
+                if os.path.exists(p)
+            ]
+        )
+    return f"{WHOLE}/{hashlib.sha1((_wk[st] + json.dumps(q)).encode()).hexdigest()[:24]}.json"
 
 
 class Sim:
     def __init__(self, st):
-        self.p = subprocess.Popen(
-            [SIM, 'serve'],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=dict(os.environ, DOTNET_EnableDiagnostics='0', CELESTE_SIM_MAPS=MAPS, DOTNET_gcServer='0'),
-        )
-        self.ask({'state': st})
+        self.st = st
+        self.p = None
+        self.busy = False
+        if st in _ck:
+            self._open()  # 检查点的文件会被下一个盖掉，马上读；起点文件不会变，用到再读
 
-    def ask(self, q):
+    def _open(self):
+        self.p = _idle.pop() if _idle else _spawn()
+        self.busy = False
+        try:
+            ok = self._ask({'state': self.st}).get('ok')
+        except Exception:
+            ok = False
+        if not ok:
+            _end(self.p)
+            self.p = _spawn()
+            self.busy = False
+            self._ask({'state': self.st})  # 留着的坏了，或者起点读不进去：换个新的再读，免得拿上一个起点去回答
+
+    def _ask(self, q):
+        self.busy = True
         self.p.stdin.write(json.dumps(q).encode() + b'\n')
         self.p.stdin.flush()
         l = self.p.stdout.readline()
         if not l:
             raise RuntimeError('模拟器退出')
+        self.busy = False
         return json.loads(l)
 
+    def ask(self, q):
+        w = _whole(self.st, q)
+        if w:
+            try:
+                return json.load(open(w))
+            except Exception:
+                pass
+        if self.p is None:
+            self._open()
+        r = self._ask(q)
+        if w and r.get('ok'):
+            try:
+                os.makedirs(WHOLE, exist_ok=True)
+                t = f'{w}.{os.getpid()}'
+                with open(t, 'w') as f:
+                    json.dump(r, f)
+                os.replace(t, w)
+            except OSError:
+                pass
+        return r
+
     def close(self):
-        try:
-            self.p.stdin.close()
-            self.p.wait(10)
-        except Exception:
-            self.p.kill()
+        p, self.p = self.p, None
+        if p is None:
+            return
+        if not self.busy and p.poll() is None and len(_idle) < KEEP:
+            _idle.append(p)
+        else:
+            _end(p)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *a):
         self.close()
+
+
+def lost(x):
+    """模拟器被系统杀掉、管道断了、内存或硬盘不够：不是搜不到，是没搜成"""
+    return isinstance(x, (OSError, EOFError, MemoryError, json.JSONDecodeError)) or '模拟器退出' in repr(x)
+
+
+def gone(o):
+    """这个任务里有没有没搜成的：有就别记成做完，主程序用 7 退出，下次重做"""
+    return '"没搜成"' in json.dumps(o, ensure_ascii=False, default=str)
 
 
 def expand(inp):
@@ -127,6 +229,7 @@ def state_at(s, fr, i):
 
 
 def ckpt(st, fr, path):
+    _ck.add(path)
     with open(path, 'w') as f:
         f.write(
             '{"format":"celeste-sim-checkpoint/1","inputs":' + json.dumps(pack(fr)) + ',"base":' + open(st).read() + '}'

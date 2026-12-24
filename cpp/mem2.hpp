@@ -1,4 +1,4 @@
-// 束搜索用的几样存放：大块数组（大页）、状态池（每个状态只占这间房用得到的那么长）、去重表、回溯链、排序。只管怎么存、怎么排，不改搜索结果
+// 束搜索用的几样存放：大块数组（大页）、状态池（每个状态只占这间房用得到的那么长）、去重、回溯链、排序。只管怎么存、怎么排，不改搜索结果
 #pragma once
 #include <sys/mman.h>
 #include <cstdint>
@@ -7,14 +7,6 @@
 #include <vector>
 #include <algorithm>
 #include <immintrin.h>
-#ifdef __SANITIZE_ADDRESS__  // 检查用的编译（-fsanitize=address）：每个状态后面留一大段禁区，读写到截掉的字段就当场报错
-#include <sanitizer/asan_interface.h>
-#define POIS(p, n) __asan_poison_memory_region((p), (n))
-#define REDZ ((sizeof(Node) + 63) & ~(size_t)63)
-#else
-#define POIS(p, n) ((void)0)
-#define REDZ ((size_t)0)
-#endif
 namespace beam2 {
 // 大块内存：2 MB 对齐，请内核给大页（随机访问时少查页表）。没碰过的地方不占内存
 struct Big {
@@ -72,78 +64,136 @@ struct Arr {
         ((T *)b.p)[n++] = v;
     }
 };
-// 整状态拷贝：两头都按 64 字节对齐，长度是 64 的倍数
-inline void cpy64(void *d, const void *s, size_t by, size_t us) {
-    char *a = (char *)d;
-    const char *b = (const char *)s;  // by 整块长度，us 真正用到的长度
-#ifdef __SANITIZE_ADDRESS__
-    std::memcpy(a, b, us);
-#elif defined(__AVX__)
-    for (size_t i = 0; i < by; i += 64) {
-        __m256i x = _mm256_load_si256((const __m256i *)(b + i)), y = _mm256_load_si256((const __m256i *)(b + i + 32));
-        _mm256_store_si256((__m256i *)(a + i), x);
-        _mm256_store_si256((__m256i *)(a + i + 32), y);
-    }
+// 状态分段存：完整的状态按 64 字节一行看，这间房用得到的行挑出来挨着存。run 是用得到的一段段行，by 是存一个要几个字节
+struct Lay {
+    struct Run {
+        uint32_t at, n;
+    } r[24];
+    int k = 0;
+    size_t by = 0;
+    void add(size_t a, size_t b) {
+        a &= ~(size_t)63;
+        b = (b + 63) & ~(size_t)63;
+        if (k && a <= r[k - 1].at + r[k - 1].n) {
+            if (b > r[k - 1].at + r[k - 1].n)
+                r[k - 1].n = (uint32_t)(b - r[k - 1].at);
+        } else
+            r[k++] = {(uint32_t)a, (uint32_t)(b - a)};
+        by = 0;
+        for (int i = 0; i < k; i++)
+            by += r[i].n;
+    }  // 段要从前往后加
+    static void cp(char *a, const char *b, size_t n) {
+#ifdef __AVX__
+        for (size_t i = 0; i < n; i += 64) {
+            __m256i x = _mm256_load_si256((const __m256i *)(b + i)),
+                    y = _mm256_load_si256((const __m256i *)(b + i + 32));
+            _mm256_store_si256((__m256i *)(a + i), x);
+            _mm256_store_si256((__m256i *)(a + i + 32), y);
+        }
 #else
-    std::memcpy(a, b, us);
+        std::memcpy(a, b, n);
 #endif
-}
+    }
+    void pack(void *d, const void *s) const {
+        char *a = (char *)d;
+        for (int i = 0; i < k; a += r[i++].n)
+            cp(a, (const char *)s + r[i].at, r[i].n);
+    }
+    void open(void *d, const void *s) const {
+        const char *b = (const char *)s;
+        for (int i = 0; i < k; b += r[i++].n)
+            cp((char *)d + r[i].at, b, r[i].n);
+    }
+    void copy(void *d, const void *s) const {
+        for (int i = 0; i < k; i++)
+            cp((char *)d + r[i].at, (const char *)s + r[i].at, r[i].n);
+    }
+};
 inline void pre64(const void *s, size_t by) {
     for (size_t i = 0; i < by; i += 64)
         _mm_prefetch((const char *)s + i, _MM_HINT_T0);
 }
-// 去重表：开放寻址，只存 64 位摘要；先 pre 再过一会儿 add，就不用等内存
-struct Seen {
-    Big b;
-    size_t mask = 0, n = 0, lim = 0;
-    bool z = false;
-    uint64_t *d() const { return (uint64_t *)b.p; }
-    void start(size_t want) {
-        size_t c = 1 << 12;
-        while (c < want * 2)
-            c *= 2;
-        if (c * 8 > b.len)
-            b.make(c * 8);
-        std::memset(b.p, 0, c * 8);
-        mask = c - 1;
-        n = 0;
-        lim = c * 5 / 8;
-        z = false;
-    }
-    void pre(uint64_t k) const { _mm_prefetch((const char *)(d() + (k & mask)), _MM_HINT_T0); }
-    bool add(uint64_t k) {
-        if (!k) {
-            bool o = !z;
-            z = true;
-            return o;
-        }
-        uint64_t *t = d();
-        size_t i = k & mask;
-        while (t[i]) {
-            if (t[i] == k)
-                return false;
-            i = (i + 1) & mask;
-        }
-        t[i] = k;
-        if (++n > lim)
-            grow();
-        return true;
-    }
-    void grow() {
-        Big o;
-        o.swap(b);
-        size_t c = mask + 1;
-        b.make(c * 16);
-        mask = c * 2 - 1;
-        lim = c * 5 / 4;
-        uint64_t *t = d(), *s = (uint64_t *)o.p;
-        for (size_t j = 0; j < c; j++)
-            if (s[j]) {
-                size_t i = s[j] & mask;
-                while (t[i])
-                    i = (i + 1) & mask;
-                t[i] = s[j];
+inline void pre64b(const void *s, size_t by) {
+    for (size_t i = 0; i < by; i += 64)
+        _mm_prefetch((const char *)s + i, _MM_HINT_T1);
+}
+// 去重：摘要相同的只留名次最靠前的父亲走出来的那个。先按摘要高位分 256 堆，堆里用小表查（表一直在一级缓存里），不用在一张大表里到处跳
+struct Uniq {
+    struct E {
+        uint64_t x;
+        uint32_t i, p;
+    };
+    Arr<E> t;
+    std::vector<uint64_t> h;
+    std::vector<E *> g;
+    std::vector<char> du;
+    uint32_t cnt[257];
+    void clear() { std::memset(cnt, 0, sizeof cnt); }
+    static size_t hi(uint64_t x) { return (size_t)(x >> 56) + 1; }
+    void run(const Arr<uint64_t> &ex, const Arr<uint32_t> &par,
+             std::vector<uint32_t> &u) {  // cnt[hi(x)] 加的时候就数好；u：留下来的下标，从小到大
+        const size_t n = ex.n;
+        const uint64_t *e = ex.d();
+        const uint32_t *pp = par.d();
+        t.need(n);
+        E *a = t.d();
+        uint32_t mx = 0;
+        for (int q = 1; q <= 256; q++)
+            mx = std::max(mx, cnt[q]);
+        for (int q = 1; q <= 256; q++)
+            cnt[q] += cnt[q - 1];
+        for (size_t i = 0; i < n; i++)
+            a[cnt[hi(e[i]) - 1]++] = {e[i], (uint32_t)i, pp[i]};  // 堆里还是原来的先后；做完 cnt[q] 是第 q 堆的末尾
+        du.assign(n, 0);
+        size_t lo = 0;
+        for (int q = 0; q < 256; q++) {
+            const size_t to = cnt[q], m = to - lo;
+            size_t c = 64;
+            while (c < m * 2)
+                c *= 2;
+            if (h.size() < c) {
+                h.resize(c);
+                g.resize(c);
             }
+            std::memset(h.data(), 0, c * 8);
+            uint64_t *k = h.data();
+            E **w = g.data();
+            E *z = nullptr;
+            auto two = [&](E *&o, E *v) {
+                if (v->p < o->p) {
+                    du[o->i] = 1;
+                    o = v;
+                } else
+                    du[v->i] = 1;
+            };
+            for (; lo < to; lo++) {
+                const uint64_t x = a[lo].x;
+                if (!x) {
+                    if (z)
+                        two(z, a + lo);
+                    else
+                        z = a + lo;
+                    continue;
+                }
+                size_t i = x & (c - 1);
+                while (k[i] && k[i] != x)
+                    i = (i + 1) & (c - 1);
+                if (k[i])
+                    two(w[i], a + lo);
+                else {
+                    k[i] = x;
+                    w[i] = a + lo;
+                }
+            }
+        }
+        u.resize(n);
+        size_t m = 0;
+        for (size_t i = 0; i < n; i++) {
+            u[m] = (uint32_t)i;
+            m += !du[i];
+        }
+        u.resize(m);
     }
 };
 // 回溯链：每个活着的状态一条记录 → 上一帧那条；没有后代、也没被记下的随时回收
@@ -186,30 +236,96 @@ struct Back {
         }
     }
 };
-// 挑选用的排序：先按格子的高位分桶，桶里再排；和整个排一遍的结果一样（比较到最后一项，没有并列）
-struct K9 {
-    uint64_t c, ex;
-    float sc;
-    uint32_t i;
-};
+// 挑选用的排序：格子、分数、摘要三级；先按格子的高位分两遍桶，桶里剩两三个再排，和整个排一遍的结果一样（比较到最后一项，没有并列）
 struct O9 {
     uint64_t k, ex;
     float sc;
     uint32_t i;
-};  // O9.k = 格内名次 << 32 | 分数（倒过来，越大越靠前）
+};  // k = 格内名次 << 32 | 分数（倒过来，越大越靠前）
 inline uint32_t dsc(float f) {
     f += 0.f;
     uint32_t u;
     std::memcpy(&u, &f, 4);
     return u >> 31 ? u : 0x7fffffffu - u;
 }
-inline bool ltK(const K9 &a, const K9 &b) {
-    if (a.c != b.c)
-        return a.c < b.c;
-    if (a.sc != b.sc)
-        return a.sc > b.sc;
-    return a.ex < b.ex;
+inline float und(uint32_t d) {
+    d = d >> 31 ? d : 0x7fffffffu - d;
+    float f;
+    std::memcpy(&f, &d, 4);
+    return f;
 }
+struct K9 {
+    uint64_t c;
+    uint32_t d, i;
+};
+struct LtK {
+    const uint64_t *ex;
+    bool operator()(const K9 &a, const K9 &b) const {
+        if (a.c != b.c)
+            return a.c < b.c;
+        if (a.d != b.d)
+            return a.d < b.d;
+        return ex[a.i] < ex[b.i];
+    }
+};
+struct Sort9 {
+    Arr<K9> a, b;
+    std::vector<uint32_t> h;
+    template <class F>
+    void run(const std::vector<uint32_t> &U, const uint64_t *ce, const float *sc, const uint64_t *ex,
+             F f) {  // 排好的一段一段交给 f(起, 止)：一段里格子是全的
+        const size_t n = U.size();
+        a.need(n);
+        K9 *x = a.d();
+        uint32_t c1[257] = {};
+        const LtK lt{ex};
+        for (uint32_t i : U)
+            c1[(ce[i] >> 56) + 1]++;
+        for (int q = 0; q < 256; q++)
+            c1[q + 1] += c1[q];
+        for (uint32_t i : U)
+            x[c1[ce[i] >> 56]++] = {ce[i], dsc(sc[i]), i};
+        for (size_t q = 0, lo = 0; q < 256; q++) {
+            const size_t hi = c1[q], m = hi - lo;
+            if (!m)
+                continue;
+            int bt = 0;
+            while (bt < 12 && (m >> bt) > 2)
+                bt++;
+            const int sh = 56 - bt;
+            const size_t nb = (size_t)1 << bt, mk = nb - 1;
+            b.need(m);
+            K9 *y = b.d();
+            h.assign(nb + 1, 0);
+            uint32_t *c = h.data();
+            for (size_t i = lo; i < hi; i++)
+                c[(x[i].c >> sh & mk) + 1]++;
+            for (size_t i = 0; i < nb; i++)
+                c[i + 1] += c[i];
+            for (size_t i = lo; i < hi; i++)
+                y[c[x[i].c >> sh & mk]++] = x[i];
+            for (size_t k = 0, s = 0; k < nb; k++) {
+                const size_t e = c[k];
+                if (e - s > 24)
+                    std::sort(y + s, y + e, lt);
+                else
+                    for (size_t i = s + 1; i < e; i++)
+                        if (lt(y[i], y[i - 1])) {
+                            const K9 v = y[i];
+                            size_t j = i;
+                            do {
+                                y[j] = y[j - 1];
+                                j--;
+                            } while (j > s && lt(v, y[j - 1]));
+                            y[j] = v;
+                        }
+                s = e;
+            }
+            f(y, y + m);
+            lo = hi;
+        }
+    }
+};
 inline bool ltO(const O9 &a, const O9 &b) {
     return a.k != b.k ? a.k < b.k : a.ex < b.ex;
 }

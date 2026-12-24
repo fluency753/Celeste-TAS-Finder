@@ -3,7 +3,7 @@
   稿子不给就用 data/章.json（prepare.py 从官方稿子换算来的）；--frames 是稿子展开成一帧一行以后的下标，前闭后开，只许改这一段；--all 连平时不碰的几间也搜。
 断了不要紧：同一条命令再跑一遍，做过的窗口会跳过（记在 做完.jsonl，原稿和程序都没变才认）。
 输出（都在 --out 里）：结果.json（原稿多快、改稿多快、改在哪、核对、花了多少）、改稿.json（能直接再喂给本程序）、改动.txt（逐处新旧按键）。
-怎么找：沿稿子的路线每隔 60 帧开一个 330 帧的窗口，用轻量模型（只算人物和常见机关）在稿子路线两边十几像素里大批试走法，找“某一刻和稿子晚几帧的状态几乎一样”的，
+怎么找：沿稿子的路线每隔 60 帧开一个 330 帧的窗口，用轻量模型（只算人物和常见机关）在稿子路线两边十几像素（wide 那一步放宽到三四十）里大批试走法，找“某一刻和稿子晚几帧的状态几乎一样”的，
 每个候选都放回完整模拟器，照抄稿子后文放到结尾才算数。只在后面被“每 3 帧查一次”的刺卡住的，记作局部省帧，最后拿来凑 3 的倍数。"""
 
 import sys, os, argparse, time, json, glob, signal, subprocess, hashlib, itertools, collections, re
@@ -29,7 +29,7 @@ def cli():
     p.add_argument('--out', required=True)
     p.add_argument('--all', action='store_true')
     p.add_argument('--seed', type=int, default=0)
-    p.add_argument('--stages', default='win,reset,chain,cross,fine,seed')
+    p.add_argument('--stages', default='win,reset,chain,cross,fine,wide,seed')
     p.add_argument('--no-gate', action='store_true')
     p.add_argument('--no-climb', action='store_true')
     p.add_argument('--id', default='')
@@ -66,6 +66,24 @@ FINE = [
     '--x',
     'cx=.25,cy=.25,cvx=2.5,cvy=3.75',
 ]
+WIDE = [
+    '--stride',
+    '60',
+    '--hor',
+    '330',
+    '--width',
+    '300000',
+    '--sec',
+    '2400',
+    '--mout',
+    '900',
+    '--M',
+    '8',
+    '--B',
+    '45',
+    '--x',
+    'cx=.5,cy=.5,strat=1',
+]  # 宽管道：离稿子远到三四十像素的走法也留，能找到一部分换走法；一个进程 0.5～1 GB
 
 
 def init():
@@ -82,7 +100,7 @@ def job(a):  # 一间房（scan）或几间连搜（chain）
     s = next((w for w in o if w.get('sum')), None)
     return (
         a,
-        0 if s else 1,
+        0 if s and not gone(o) else 7,
         runsec() - t,
         f"窗口{s['win']} 不合{s['err']} 做成{[h[0] for h in s['hits']]}" if s else str([w.get('bad') for w in o])[:200],
     )
@@ -274,10 +292,10 @@ def tryone(a):
     st, ch, tol, fr = a
     if 's' not in _S:
         _S['s'] = Sim(st)
-    y = play(_S['s'], fr, ch, tol)
-    f0 = y['frames'][0][0] if y.get('frames') else 0
+    y = play(_S['s'], fr, ch, tol, rows='last')
+    f0 = y['frames'][-1][0] - y['count'] + 1 if y.get('frames') else 0
     d = [v[0] - f0 for v in y.get('events') or [] if v[1] == 'death']
-    return y.get('stop'), y.get('detail'), len(d), d[-1] if d else None, y.get('time') or 0, len(y.get('frames') or [])
+    return y.get('stop'), y.get('detail'), len(d), d[-1] if d else None, y.get('time') or 0, y.get('count') or 0
 
 
 def combine(ex, ch, st, tol, H, G, base, tend):
@@ -583,6 +601,16 @@ def main():
                     ],
                 )
             )
+        elif k == 'wide':
+            stages.append(
+                (
+                    k,
+                    [
+                        ('scan', None, (ch, st, H, j, tol, plan, ns(WIDE + c, ZZ.seed)))
+                        for j, c in sorted(chunks(120), key=lambda x: -worth(*x))
+                    ],
+                )
+            )
         elif k == 'seed':
             stages.append(
                 (
@@ -597,7 +625,7 @@ def main():
             )
     PH = lambda d, fp: hashlib.sha256(
         '\n'.join(H).encode()
-        + b''.join(open(os.path.join(d, f), 'rb').read() for f in ('scan.py', 'chain.py', 'ext.py'))
+        + b''.join(open(os.path.join(d, f), 'rb').read() for f in ('scan.py', 'chain.py', 'ext.py', 'cas.py'))
         + open(fp, 'rb').read()
     ).hexdigest()[:16]
     ver = PH(HERE, scan.FP)

@@ -21,7 +21,7 @@ celeste-sim map Celeste/9-Core --side B      # 标准输出一份 JSON
 
 `celeste-sim serve`：标准输入一行一个 JSON 请求，标准输出一行一个 JSON 回复。
 
-先读起点，再一次次放按键。每次都从起点重新开始，不累积：
+先读起点，再一次次放按键。每次都从起点重新开始，不累积。进程用完不关，会接着读下一个起点，后读的顶掉先读的；读不进去就回 `"ok": false`：
 
 ```json
 {"state": "starts/8B.json"}
@@ -54,7 +54,7 @@ celeste-sim map Celeste/9-Core --side B      # 标准输出一份 JSON
 | `player` | 另回玛德琳的全部内部字段，名字和游戏里的字段相同 |
 | `set` | 开放之前先改她的这些字段，写法和 `player` 回来的一样 |
 | `clock`、`set_clock` | 读、改关卡时钟：`{"TimeActive": 秒, "RawTimeActive": 秒}` |
-| `track_fields` | `{"类型名": ["字段", …]}`，另回这类机关每帧的位置和这些字段 |
+| `track_fields` | `{"类型名": ["字段", …]}`，另回这类机关每帧的位置和这些字段。字段名可以带点往里取，例如 `Hold.Holder`。看不见的也要能给，例如管节拍块的 `CassetteBlockManager` |
 | `death_cause` | 另回每次死亡是被什么弄死的 |
 
 **回复**
@@ -64,6 +64,7 @@ celeste-sim map Celeste/9-Core --side B      # 标准输出一份 JSON
 | `ok`、`error` | 成没成，没成的原因 |
 | `stop`、`detail` | 为什么停：`done` 按键放完、`death`、`room`、`cutscene`（`detail` 是剧情名，吃心是 `Celeste.HeartGem`）、`save_quit`、`unsupported` |
 | `room` | 停下时在哪间 |
+| `count` | 请求里写了 `rows` 才有：一共放了几帧 |
 | `frames` | 每帧一行：`[帧号, x, y, 横速, 竖速, 状态, 冲刺数, 着没着地]` |
 | `events` | `[帧号, 类型, 说明]`：`room` 开始换房、`entered` 进了新房间、`death`、`heart` 吃心、`reenter` 保存退出以后重新进来 |
 | `time`、`times` | 最后的计时、每帧的计时，170000 是一帧。冻结帧不走 |

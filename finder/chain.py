@@ -33,6 +33,7 @@ class Chain(Relay):
         re_ = [v[0] - s.F[0][0] for v in s.rh.get('events') or [] if v[1] == 'reenter']
         s.tq = s.tol and bool(re_) and e0 < max(re_)
         s.seenm = set()
+        s.carry = collections.defaultdict(list)  # carry：照抄原稿就活着走完、还早着的，当成那一间的出房，接着往后搜
 
     def go(s, j0, j1, pick=None):
         """pick：别处来的一批进房状态（换走法用），这时接着用原来的起点"""
@@ -178,7 +179,15 @@ class Chain(Relay):
                 lv['wave'] = 1  # 整间铺开搜，不跟原稿的路线
             roots = [dict(p=hp, lead=0, fr=H[e0 : tail or e], dig=None)] + pick
             with open(f'{s.tmp}/r.jsonl', 'w') as f:
-                [f.write(json.dumps(dict(player=u['p'], lead=u['lead'])) + '\n') for u in roots]
+                [
+                    f.write(
+                        json.dumps(
+                            dict(player=u['p'], lead=u['lead'], **({'theo': u['theo']} if u.get('theo') else {}))
+                        )
+                        + '\n'
+                    )
+                    for u in roots
+                ]
             if not tail:
                 J['roots'] = f'{s.tmp}/r.jsonl'
             json.dump(J, open(f'{s.tmp}/j.json', 'w'))
@@ -196,6 +205,8 @@ class Chain(Relay):
             if r.returncode:
                 lv['err'] = f'码{r.returncode} ' + (r.stderr or '')[-170:].strip()
                 pick = []
+                if r.returncode < 0:  # 负的：中途被系统杀了，不是“不合”
+                    lv['没搜成'] = r.returncode
                 if os.environ.get('KEEPJ'):
                     shutil.copy(f'{s.tmp}/j.json', os.environ['KEEPJ'])
                     shutil.copy(f'{s.tmp}/r.jsonl', os.environ['KEEPJ'] + '.r')
@@ -221,12 +232,23 @@ class Chain(Relay):
                 pick = []
                 lv.update(done=1, t=round(runsec() - t1, 1))
                 continue  # 做成了：记下，下一间从人类进房状态接着搜
-            if not ex or q['good']:
+            cy = (
+                [
+                    (dict(lead=l9, root=0, gap=g9, oth=0.0, exit=[], cp=1), f9)
+                    for f9, l9, g9 in sorted(s.carry.pop(j, []), key=lambda v: (-v[1], v[2]))[:400]
+                ]
+                if not last
+                else []
+            )
+            lv['照抄过来'] = len(cy)
+            if (not ex and not cy) or q['good']:
                 pick = []
                 lv['t'] = round(runsec() - t1, 1)
                 continue
             # 出房的：真模拟器放到下一间进房，留下真的
-            U, bad = s.exits(j, ih, [(c, roots[c['root']]['fr'] + expand(c['inputs'])) for c in gx], lv)
+            U, bad = s.exits(
+                j, ih, [(c, roots[c['root']]['fr'] + expand(c['inputs'])) for c in (gx if ex else [])] + cy, lv
+            )
             lv.update(real=len(U), bad=bad, rl=dict(collections.Counter(u['lead'] for u in U)))
             E1 = sorted((u for u in U if u['lead'] >= 1), key=lambda u: u['c']['gap'] + 0.25 * u['c']['oth'])
             nh = s.tails(j, ih, [(u['f0'], u['lead'], u['c']['gap']) for u in E1[:300]], lv) if E1 else 0
@@ -238,7 +260,7 @@ class Chain(Relay):
             lv['t'] = round(runsec() - t1, 1)
             lv['bestlead'] = A[0]['lead'] if A else None
             if A:
-                lv['ex_best'] = [dict(lead=u['lead'], at=u['c']['exit'], fr=pack(u['fr'])) for u in A[:3]]
+                lv['ex_best'] = [dict(lead=u['lead'], at=u['c'].get('exit'), fr=pack(u['fr'])) for u in A[:3]]
         s.pick = pick
         if fresh and not getattr(s, 'hold', False):
             s.sw.close()
@@ -258,7 +280,13 @@ class Chain(Relay):
             R = s.sw.ask(
                 {
                     'batch': [
-                        dict(req(f + tr, s.ch, stop_on_death=True, rows='last'), player=True, clock=True, digest=True)
+                        dict(
+                            req(f + tr, s.ch, stop_on_death=True, rows='last'),
+                            player=True,
+                            clock=True,
+                            digest=True,
+                            **(dict(track_fields=ext.seek.THF) if s.X.get('theo') else {}),
+                        )
                         for _, f in L[i : i + NB]
                     ]
                 }
@@ -287,15 +315,30 @@ class Chain(Relay):
                     continue
                 seen.add((ld, x['digest']))
                 U.append(
-                    dict(p=p, lead=ld, fr=f + tr, f0=f, dig=x['digest'], c=c, clock=x['clock'], dw=x['digestWorld'])
+                    dict(
+                        p=p,
+                        lead=ld,
+                        fr=f + tr,
+                        f0=f,
+                        dig=x['digest'],
+                        c=c,
+                        clock=x['clock'],
+                        dw=x['digestWorld'],
+                        theo=ext.seek.theoat(x),
+                    )
                 )
         return U, bad
 
     def choose(s, U, E1, j, ax, sg):
         v = lambda u: u['p']['Speed'][0] * sg if ax == 'x' else u['p']['Speed'][1] * sg
-        A = sorted(U, key=lambda u: (-u['lead'], -v(u)))
         n = s.z.roots
         r9 = random.Random(j)
+        # 早几十上百帧的多半是没做该做的事（没拿钥匙、没碰开关）直接走了，只带少数几个，别占满名额
+        far = [u for u in U if u['lead'] > 60]
+        if len(far) > n // 20:
+            keep = {id(u) for u in r9.sample(far, n // 20)}
+            U = [u for u in U if u['lead'] <= 60 or id(u) in keep]
+        A = sorted(U, key=lambda u: (u['lead'] > 60, -u['lead'], -v(u)))
         top = A[: n // 3] + E1[: n // 4] + sorted((u for u in U if u['lead'] == 0), key=lambda u: -v(u))[: n // 5]
         ids = {id(u) for u in top}
         rest = [u for u in U if id(u) not in ids]
@@ -365,6 +408,9 @@ class Chain(Relay):
                     continue
                 seen.add((x.get('digest'), l2))
                 al.append((l2, g, f, i))
+                k9 = next((k for k in range(len(s.mh)) if s.mh[k][2] is not None and s.mh[k][2] + 2 == c), None)
+                if k9 is not None and s.mh[k9][0] >= i:
+                    s.carry[k9].append((f + H[i + 1 : s.mh[k9][0] + 1], l2, g))
         lv[f'{kind}测'] = len(L)
         lv[f'{kind}活'] = len(al)
         al.sort(key=lambda v: v[1])
@@ -432,7 +478,14 @@ def wchain(a):
         import traceback
 
         o = dict(
-            ch=ch, j0=seg[0], j1=seg[1], bad=repr(x)[:300], trace=traceback.format_exc()[-1200:], rooms=[], hits=[]
+            ch=ch,
+            j0=seg[0],
+            j1=seg[1],
+            bad=repr(x)[:300],
+            trace=traceback.format_exc()[-1200:],
+            rooms=[],
+            hits=[],
+            **({'没搜成': 1} if lost(x) else {}),
         )
     o['sec'] = round(runsec() - t0, 1)
     json.dump(o, open(f'{PO}/chain/{z.tag or ch}_{seg[0]}{ft(z)}.json', 'w'), ensure_ascii=False)
@@ -446,7 +499,7 @@ def tellc(o):
         return h + '坏 ' + o['bad']
     for l in o['rooms']:
         if 'err' in l:
-            p.append(f"{l['room']}:不合")
+            p.append(f"{l['room']}:{'没搜成（程序被杀）' if '没搜成' in l else '不合'}")
             continue
         if 'N' not in l:
             p.append(f"{l['room']}:跳")
@@ -493,8 +546,12 @@ def main():
     os.makedirs(f'{PO}/chain', exist_ok=True)
     S = [tuple(int(v) for v in (x.split('-') if '-' in x else (x, x))) for x in z.segs.split(',')]
     with ProcessPoolExecutor(int(os.environ.get('JOB_THREADS', 1))) as ex:
+        g9 = 0
         for o in ex.map(wchain, [(z.ch, st, H, g, tol, plan, z) for g in S]):
             print(tellc(o), flush=True)
+            g9 += gone(o)
+    if g9:
+        sys.exit(7)
 
 
 if __name__ == '__main__':

@@ -114,7 +114,13 @@ def one_exit(a):
                 r = subprocess.run([FP, f'{tmp}/j.json', f'{tmp}/o.jsonl'], capture_output=True, text=True, cwd=ROOT)
                 if r.returncode:
                     o['runs'].append(
-                        dict(a=a0, n=N, mode=mode, err=(r.stderr or '')[-160:].strip() or f'码 {r.returncode}')
+                        dict(
+                            a=a0,
+                            n=N,
+                            mode=mode,
+                            err=(r.stderr or '')[-160:].strip() or f'码 {r.returncode}',
+                            **({'没搜成': r.returncode} if r.returncode < 0 else {}),
+                        )
                     )
                     continue
                 q = json.loads(r.stdout.strip().splitlines()[-1])
@@ -266,6 +272,8 @@ def one_exit(a):
 
         o['bad'] = repr(x)[:300]
         o['trace'] = traceback.format_exc()[-900:]
+        if lost(x):
+            o['没搜成'] = 1
     o['sec'] = round(runsec() - t0, 1)
     json.dump(o, open(f'{PO}/fp/{z.tag or ch}_{k}.json', 'w'), ensure_ascii=False)
     return o
@@ -329,8 +337,12 @@ def main():
     H = expand(json.load(open(plan))['inputs'])
     tol = z.ch in TOL
     with ProcessPoolExecutor(int(os.environ.get('JOB_THREADS', 1))) as ex:
+        g9 = 0
         for o in ex.map(one_exit, [(z.ch, st, H, int(k), tol, plan, z) for k in z.ks.split(',')]):
             print(say(o), flush=True)
+            g9 += gone(o)
+    if g9:
+        sys.exit(7)
 
 
 if __name__ == '__main__':

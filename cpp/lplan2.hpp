@@ -191,6 +191,9 @@ inline void loadPlayer(lite::S &s, const JV &p) {
         s.sfdy = V("starFlyLastDir", 1);
         s.sfN = B("starFlyTransforming") ? 1 : 100;
     }  // 羽毛里进房
+    if (lite::S::SK)
+        if (auto q = p.get("Engine.TimeRate"))
+            s.sk9.tr = (float)q->num();
     if (s.datk == 0)
         s.datk = -1e-20f;
     if (auto q = p.get("gliderBoostTimer")) {
@@ -240,6 +243,10 @@ inline void initWorld(lite::S &s, const lite::World &W) {
     s.tsi = W.tsOff;
     for (int i = 0; i < W.pfN; i++)
         s.pf[i] = W.pfA[i];
+    if (W.casN)
+        s.cs = W.casA;
+    if (W.skN)
+        s.sk9 = W.skA;
     if (W.fbSet) {
         s.fbM = W.fbA.M;
         for (int i = 0; i < 10; i++) {

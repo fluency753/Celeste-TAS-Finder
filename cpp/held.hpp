@@ -208,6 +208,25 @@ inline bool heldTraces(const World &W, const G &get, const Node &n0, unsigned pm
                    s.th ? s.tvy
                    : g  ? g->vy
                         : 0.f);
+            if (W.casN && getenv("CASP")) {
+                auto &c = s.cs;
+                printf("$ %.9g %d %d %d", c.bt, c.bi, c.ci, c.fl);
+                for (int i = 0; i < W.casN; i++)
+                    printf(" %d",
+                           (c.on >> i & 1) | (c.o1 >> i & 1) << 1 | (c.o2 >> i & 1) << 2 | (c.low >> i & 1) << 3);
+                printf("\n");
+            }
+            if (getenv("SKP")) {
+                printf("$");
+                for (int i = 0; i < W.skN && W.skS; i++) {
+                    auto &k = s.sk9.k[i];
+                    printf(" %d %.4f %.4f %d", i, k.x + k.rx, k.y + k.ry, k.fl & 32 ? -1 : k.st);
+                }
+                printf(" |");
+                for (size_t i = 0; i < W.gates.size(); i++)
+                    printf(" %.0f %.0f %.0f", W.gates[i].x, W.gates[i].y, s.g[i].h);
+                printf(" | %d %.6f\n", s.dsp, W.skS ? s.sk9.tr : 1.f);
+            }
             if (s.dead || s.exit)
                 break;
         }

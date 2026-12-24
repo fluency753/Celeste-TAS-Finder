@@ -24,7 +24,7 @@
 6C   6C.tas  6C             6     Celeste/6-Reflection      C
 7A   7A.tas  7A             27    Celeste/7-Summit          A
 7Ba  7B.tas  7B_front       29    Celeste/7-Summit          B
-7Bb  7B.tas  7B_back        771   Celeste/7-Summit          B
+7Bb  7B.tas  7B_back        770   Celeste/7-Summit          B
 7C   7C.tas  7C             6     Celeste/7-Summit          C
 8A   8A.tas  8A             80    Celeste/9-Core            A
 8B   8B.tas  8B             9     Celeste/9-Core            B

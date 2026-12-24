@@ -158,9 +158,12 @@ inline void genGl(const LSim &m, const Node &n, std::vector<Act> &o) {
         for (int mx = -1; mx <= 1; mx++)
             o.push_back(mk(mx, 1, 0, 1));
 }
+static const bool FACE = getenv("FACE") != nullptr;
 inline void gen(const LSim &m, const Node &n, std::vector<Act> &o, const Opt &op) {
     const S &s = n.s;
     o.clear();
+    if (m.W.skS || !m.W.dts.empty())
+        m.setDT(s); /* 有慢动作的房间：各个状态的一帧不一样长，拿来比之前先定好 */
     bool near = thNear(s, 8);
     if (s.st == PICKUP) {
         o.push_back(mk(0, 0, 0, 1));
@@ -193,7 +196,7 @@ inline void gen(const LSim &m, const Node &n, std::vector<Act> &o, const Opt &op
         }
         o.push_back(mk(0, 0, 0, 0));
         for (int mx = -1; mx <= 1; mx += 2)
-            if (mx != s.face && (m.climbChk(s, mx, 0) || m.climbChk(s, mx, 4) || m.wjc(S(s), mx) || getenv("FACE")))
+            if (mx != s.face && (m.climbChk(s, mx, 0) || m.climbChk(s, mx, 4) || m.wjc(s, mx) || FACE))
                 o.push_back(mk(mx, 0, 0, 0));
         if (near)
             o.push_back(mk(0, 0, 0, 1));
@@ -351,9 +354,20 @@ inline void gen(const LSim &m, const Node &n, std::vector<Act> &o, const Opt &op
     }
 }
 // 会动的实心块是不是在身边（它们先动、人后动，这一帧就可能够得着，所以放宽几像素）
+#ifdef CHKSC
+inline bool mvNearF(const LSim &m, const S &s, int px, int py);
 inline bool mvNear(const LSim &m, const S &s, int px, int py) {
+    return m.two9("mvNear", [&] { return mvNearF(m, s, px, py); });
+}
+#define MVN9 mvNearF
+#else
+#define MVN9 mvNear
+#endif
+inline bool MVN9(const LSim &m, const S &s, int px, int py) {
     const World &W = m.W;
     float x = s.x - 4 - px, y = s.y - m.ph(s) - py, w = 8 + 2 * px, h = m.ph(s) + 2 * py;
+    if (m.noR(Far::SOL, x, y, w, h))
+        return false;
     for (size_t i = 0; i < W.flb.size(); i++)
         if (s.F(i).ph != 9 && hit(x, y, w, h, s.F(i).x, s.F(i).y, W.flb[i].r.w, W.flb[i].r.h))
             return true;
@@ -372,9 +386,15 @@ inline bool mvNear(const LSim &m, const S &s, int px, int py) {
     for (size_t i = 0; i < W.sbs.size(); i++)
         if (hit(x, y, w, h, s.sb[i].x, s.sb[i].y, W.sbs[i].r.w, W.sbs[i].r.h))
             return true;
+    for (int i = 0; i < W.casN; i++)
+        if ((s.cs.on >> i & 1) || W.cas[i].ix == s.cs.ci) {
+            const R &r = W.tsb[W.casB + i];
+            if (hit(x, y, w, h, r.x, r.y + LSim::casO(s, i), r.w, r.h))
+                return true;
+        }  // 马上要变实的也算
     if (!W.tsb.empty() && !W.tsT.empty()) {
         const World::TP *q = W.tsT[std::min<size_t>(std::max<int>(s.tsi, 0), W.tsT.size() - 1)].data();
-        for (size_t i = 0; i < W.tsb.size(); i++)
+        for (size_t i = 0; i < W.tsK(); i++)
             if (q[i].on && hit(x, y, w, h, q[i].x, q[i].y, W.tsb[i].w, q[i].h >= 0 ? q[i].h : W.tsb[i].h))
                 return true;
     }
@@ -481,9 +501,11 @@ inline void genMore(const LSim &m, const Node &n, std::vector<Act> &o, const Opt
         }
     }
     if (s.duck && s.st != CLIMB && m.canUn(s)) {
-        S u = s;
+        S &u = const_cast<S &>(s);
         u.duck = false;
-        if (m.wjc(u, -1) || m.wjc(u, 1))
+        const bool w9 = m.wjc(u, -1) || m.wjc(u, 1);
+        u.duck = true; /* 临时站起来看一眼，省一次整状态拷贝 */
+        if (w9)
             for (int mx = -1; mx <= 1; mx++) {
                 add(mk(mx, 0, 2, 0));
                 if (!s.hold && op.climb)
@@ -572,7 +594,33 @@ inline uint64_t exactGl(const S &s, uint64_t h) {  // 水母：每只的位置�
         }
     return h;
 }
-inline uint64_t exact(const Node &n) {
+inline uint64_t exactSk(
+    const S &s, uint64_t h,
+    bool co) {  // 追踪怪：每只的位置、速度、走到哪一步；慢动作倍率；镜头按 2 像素分格（怪在屏幕外又离得远就看不见人）
+    const int n = std::min(8, (int)((S::CP - offsetof(S, sk9) - offsetof(SKB, k)) / sizeof(SKN)));
+    if (co) {
+        for (int i = 0; i < n; i++) {
+            auto &k = s.sk9.k[i];
+            h = mix(h, (uint64_t)(uint16_t)(k.x >> 3) << 32 | (uint64_t)(uint16_t)(k.y >> 3) << 16 |
+                           (uint64_t)(uint8_t)k.st);
+        }
+        return h;
+    }  // co：只看个大概。挑合并时用，免得同一个人配上一堆只差一点点的怪，把名额占满
+    h = mix(h, fb(s.sk9.tr) << 32 | fb(s.sk9.c1));
+    h = mix(h, (uint64_t)(uint32_t)((int)std::floor(s.cmx * .5f) * 65536 + (int)std::floor(s.cmy * .5f)));
+    for (int i = 0; i < n; i++) {
+        auto &k = s.sk9.k[i];
+        h = mix(h, (uint64_t)(uint16_t)k.x << 48 | (uint64_t)(uint16_t)k.y << 32 | (uint64_t)(uint8_t)k.st << 24 |
+                       (uint64_t)(uint8_t)k.ph << 20 | (uint64_t)k.fl << 8 | k.rn);
+        h = mix(h, fb(k.rx) << 32 | fb(k.ry));
+        h = mix(h, fb(k.vx) << 32 | fb(k.vy));
+        h = mix(h, fb(k.lx) << 32 | fb(k.ly));
+        h = mix(h, (fb(std::max(0.f, k.wt)) << 32 | fb(k.u)) ^ (uint64_t)(uint16_t)k.pi << 24 ^
+                       (k.fl & 4 ? (uint64_t)k.pt->id : 0));
+    }
+    return h;
+}
+inline uint64_t exact(const Node &n, bool co = false) {
     const S &s = n.s;
     uint64_t h = 1;
     h = mix(h, (uint64_t)(uint32_t)s.x << 32 | (uint32_t)s.y);
@@ -604,11 +652,24 @@ inline uint64_t exact(const Node &n) {
                 h = mix(h, (uint64_t)(f.i + 1) << 40 ^ (uint64_t)(uint16_t)f.ox << 20 ^ (uint16_t)f.oy);
     if (s.fgh)
         h = mix(h, (uint64_t)s.fgh << 40 ^ (uint64_t)(uint16_t)s.fghx << 20 ^ (uint16_t)s.fghy);
+    if (S::on >> 12 & 1)
+        for (auto &g : s.g)
+            if (g.ph || g.open || g.lock || g.t > 0 || g.hw < .2f || g.dv != 0)
+                h = mix(h, (fb(g.h) << 32 | fb(std::max(0.f, g.t))) ^ fb(std::max(0.f, g.hw)) << 9 ^
+                               (uint64_t)(uint8_t)g.ph << 4 ^ (uint64_t)g.open << 1 ^ (uint64_t)g.lock);  // 神庙门
+    if (S::on >> 11 & 1) {
+        const CasS &c = s.cs;
+        h = mix(h, fb(c.bt) << 32 | (uint64_t)(c.bi % 8) << 24 | (uint64_t)c.ci << 16 | c.fl);
+        h = mix(h, (uint64_t)c.on | (uint64_t)c.low << 16 | (uint64_t)c.o1 << 32 | (uint64_t)c.o2 << 48);
+        if (c.lf)
+            h = mix(h, c.lf);
+    }  // 节拍块
     if (HAS(gl))
         h = exactGl(s, h);
     if (s.hold)
         h = mix(h, (uint64_t)(uint8_t)s.ca << 40 ^ (uint64_t)(uint8_t)s.caF << 48 ^ fb(s.caT) ^
-                       (uint64_t)fb(s.scaleY) << 20 ^ (s.st == PICKUP ? (uint64_t)fb(s.pkT) << 9 : 0));
+                       (uint64_t)fb(s.scaleY) << 20 ^
+                       (s.st == PICKUP || (s.pk > 0 && s.pk < 100) ? (uint64_t)fb(s.pkT) << 9 : 0));
     if (s.dsm || s.dsi >= 0)
         h = mix(h, (uint64_t)s.dsm << 40 ^ fb(s.dso) ^ (uint64_t)fb(s.dsv) << 7);
     if (s.st == STAR) {
@@ -621,9 +682,11 @@ inline uint64_t exact(const Node &n) {
                 h = mix(h, (uint64_t)(uint16_t)c.dy << 40 | (uint64_t)c.ph << 60 | fb(c.sp));
     if (s.nwT > 0)
         h = mix(h, fb(s.nwT));
-    if (s.sgP)
+    if (s.sgP) {
         h = mix(h, fb(s.sgT) << 8 | s.sgP);
-    // B5 补：原来漏了这些，状态不同会被当成同一个去掉（最要命的是撞墙存下的横速 wr）
+        h = mix(h, fb(s.sgR) << 32 | fb(s.sgx + s.sgrx));
+    }
+    // 这些也要算进去，不然状态不同会被当成同一个去掉（最要命的是撞墙存下的横速 wr）
     if (s.wrT > 0)
         h = mix(h, fb(s.wr));
     if (s.wbT > 0)
@@ -641,6 +704,10 @@ inline uint64_t exact(const Node &n) {
         h = mix(h, fb(s.ddx) << 32 | fb(s.ddy));
     if (s.st == DASH && s.coph < 3)
         h = mix(h, fb(s.bdx));
+    if (s.st == PICKUP) {
+        h = mix(h, fb(s.osx) << 32 | fb(std::min(s.osy, 0.f)));
+        h = mix(h, fb(std::max(0.f, s.ovar)));
+    }
     if (pos<4>(s.cmT))
         for (int i = 0; i < 4; i++)
             if (s.cmT[i] > 0)
@@ -659,6 +726,8 @@ inline uint64_t exact(const Node &n) {
         h = mix(h, fb(s.varS));
     if (s.wsT < 1.19f)
         h = mix(h, fb(s.wsT));
+    if (s.wsDir)
+        h = mix(h, 0x35);
     if (s.st == CLIMB)
         h = mix(h, fb(s.cnm));
     if (s.autoT > 0)
@@ -702,7 +771,10 @@ inline uint64_t exact(const Node &n) {
         for (int i = 0; i < 5; i++)
             if (s.mb[i].ph)
                 h = mix(h, (uint64_t)s.mb[i].ph << 60 ^ (uint64_t)(uint32_t)(s.mb[i].x * 4096 + s.mb[i].y) << 20 ^
-                               fb(std::max(0.f, s.mb[i].t)) ^ fb(s.mb[i].rx + s.mb[i].ry + s.mb[i].sp));
+                               fb(std::max(0.f, s.mb[i].t)) ^ fb(s.mb[i].rx + s.mb[i].ry + s.mb[i].sp)),
+                h = mix(h, (fb(s.mb[i].an) << 32 | fb(s.mb[i].ta)) ^ (fb(s.mb[i].rx) << 32 | fb(s.mb[i].ry)) << 7 ^
+                               fb(std::max(0.f, s.mb[i].ct)) << 17 ^ fb(std::max(0.f, s.mb[i].cr)) << 3 ^
+                               fb(std::max(0.f, s.mb[i].ns)) << 27 ^ (uint64_t)s.mb[i].tr << 2);
     if (ON(bb, 6))
         for (int i = 0; i < 6; i++)
             if (s.bb[i].st || s.bb[i].rx != 0 || s.bb[i].ry != 0)
@@ -736,7 +808,9 @@ inline uint64_t exact(const Node &n) {
         h = mix(h, (uint64_t)s.bhk << 48 | (uint64_t)(uint16_t)s.bsT << 32 | (uint64_t)(uint16_t)s.bsP << 16 | s.atP);
     if (s.atP)
         h = mix(h, fb(s.atW));
-    if (HAS(pf))
+    if (S::SK)
+        h = exactSk(s, h, co);
+    else if (HAS(pf))
         for (int i = 0; i < 8; i++)
             if (s.pf[i].ph)
                 h = mix(h, ((uint64_t)s.pf[i].ph << 56 ^ fb(s.pf[i].y) << 20 ^ fb(s.pf[i].x) ^
@@ -752,8 +826,11 @@ inline uint64_t exact(const Node &n) {
                 h = mix(h, (uint64_t)s.cb[i].ph << 40 ^ (uint64_t)i << 48 ^ fb(std::max(0.f, s.cb[i].t)));
     if (ON(sb, 10))
         for (auto &b : s.sb)
-            if (b.lerp != 0 || b.t)
+            if (b.lerp != 0 || b.t) {
                 h = mix(h, fb(b.lerp) << 32 | fb(b.v));
+                h = mix(h, (fb(b.rx) << 32 | fb(b.ry)) ^ fb(std::max(0.f, b.ret)) << 13 ^ (uint64_t)(uint8_t)b.t << 5 ^
+                               (uint64_t)b.on << 3);
+            }
     h = mix(h, n.pj);
     if (s.st == DREAM || s.dj)
         h = mix(h, (uint64_t)fb(std::max(0.f, s.ddT)) << 1 | s.dj);
@@ -761,14 +838,25 @@ inline uint64_t exact(const Node &n) {
         h = mix(h, fb(s.jb));
     if (s.sqh)
         h = mix(h, s.sqh);
+    if (s.bmL)
+        h = mix(h, (uint64_t)(int64_t)std::lround(s.bux * 256.f) << 32 ^
+                       (uint64_t)(uint32_t)(int)std::lround(s.buy * 256.f));
+    if (HAS(bax) && s.shL)
+        for (int i = 0; i < 4; i++)
+            if (s.shL >> i & 1) {
+                auto &q = s.sh[i];
+                h = mix(h, (uint64_t)(i + 1) << 60 ^ (uint64_t)(uint8_t)(q.dx >> 8) << 32 ^
+                               (uint64_t)(uint8_t)(q.dy >> 8) << 24 ^ (uint64_t)(uint8_t)(q.x >> 9) << 8 ^
+                               (uint8_t)(q.y >> 9));
+            }
     return h;
 }
 struct Goal {
     int t;
     uint32_t rec;
     Act a;
-    const Node *n;
-};  // rec：出房前那个状态的回溯记录
+    const char *n;
+};  // rec：出房前那个状态的回溯记录；n：出房那一刻的状态（分段存的，用 Result::s 摊开看）
 struct Beam;
 struct Cfg {
     std::function<bool(const Node &, Act)> filt;
@@ -795,34 +883,51 @@ struct Cfg {
     std::function<void(int, Beam &)> hook;
     int stopAfterGoal = 1 << 30;
 };
-// 一层状态：只有一块池子，每个状态占 st 字节（8 字节头 + CP，向上取整到 64）；第 i 名放在第 sl[i] 格，回溯记录是 rc[i]
+// 一层状态：只有一块池子，每个状态只存这间房用得到的几段（ly）；第 i 名放在第 sl[i] 格，回溯记录是 rc[i]。用的时候摊开成完整的一份，没存的段是默认值
 struct Beam {
-    size_t st = 0, us = 0, nx = 0;
-    Big mem;
+    Lay ly;
+    size_t st = 0, nx = 0;
+    Big mem, tb;
+    Node *tmp = nullptr;
     Back bk;
-    std::vector<uint32_t> sl, rc, fre;
+    std::vector<uint32_t> sl, rc, fre, who;
+    static size_t full() { return (sizeof(Node) + 63) & ~(size_t)63; }
+    static Node *mkN(Big &b, size_t n) {
+        b.make(n * full());
+        for (size_t i = 0; i < n; i++)
+            new (b.p + i * full()) Node();
+        return (Node *)b.p;
+    }
+    void init(size_t w) {
+        for (int i = 0; i < S::nsg; i++)
+            ly.add(offsetof(Node, s) + S::sg[i][0] - (i ? 0 : offsetof(Node, s)), offsetof(Node, s) + S::sg[i][1]);
+        st = ly.by;
+        mem.make((w + 8) * st);
+        tmp = mkN(tb, 1);
+    }
     size_t size() const { return sl.size(); }
     bool empty() const { return sl.empty(); }
     void clear() {
         sl.clear();
         rc.clear();
     }
-    Node &at(uint32_t k) const { return *(Node *)(mem.p + (size_t)k * st); }
-    Node &operator[](size_t i) const { return at(sl[i]); }
-    void cp(Node &d, const Node &s) const { cpy64(&d, &s, st, us); }
+    char *at(uint32_t k) const { return mem.p + (size_t)k * st; }
+    const Node &operator[](size_t i) const {
+        ly.open(tmp, at(sl[i]));
+        return *tmp;
+    }  // 摊开到同一块地方：下一次取就盖掉了
     uint32_t get() {
         if (!fre.empty()) {
             uint32_t k = fre.back();
             fre.pop_back();
             return k;
         }
-        if ((nx + 1) * st + sizeof(Node) > mem.len) {
+        if ((nx + 1) * st > mem.len) {
             Big q;
             q.make(mem.len * 2);
             std::memcpy(q.p, mem.p, nx * st);
             mem.swap(q);
         }
-        POIS(mem.p + nx * st + us, st - us);
         return (uint32_t)nx++;
     }
 };
@@ -838,30 +943,40 @@ struct Result {
     Result() {}
     Result(const Result &) = delete;
     Result &operator=(const Result &) = delete;
-    const Node *keep(const Node &n) {
+    const char *keep(const Node &n) {
         const size_t k = Big::M / B.st;
         if (gn == gm.size() * k) {
             gm.push_back(new Big());
             gm.back()->make(Big::M);
         }
-        Node *q = (Node *)(gm.back()->p + gn++ % k * B.st);
-        POIS((char *)q + B.us, B.st - B.us);
-        B.cp(*q, n);
+        char *q = gm.back()->p + gn++ % k * B.st;
+        B.ly.pack(q, &n);
         return q;
     }
-};  // 出房的那些状态也只存用得到的长度
+    const S &s(const Goal &g) const {
+        B.ly.open(B.tmp, g.n);
+        return B.tmp->s;
+    }
+};
 inline void run(Result &R, const World &W, const std::vector<Node> &roots, const Cfg &c) {
     Beam &F = R.B;
-    const size_t us = F.us = offsetof(Node, s) + std::min(S::CP, sizeof(S)),
-                 st = F.st = ((us + 63) & ~(size_t)63) + REDZ;
-    F.mem.make((std::max((size_t)c.width, roots.size()) + 8) * st + sizeof(Node));
+    F.init(std::max((size_t)c.width, roots.size()));
+    const Lay ly = F.ly;
+    const size_t st = F.st;
     F.bk.roots(roots.size());
+    Big sb;
+    Node *nb = Beam::mkN(sb, 3);
+    auto nd = [&](size_t k) -> Node & {
+        return *(Node *)((char *)nb + k * Beam::full());
+    };
+    Node &pa = nd(0), &ch = nd(1), &g9 = nd(2);  // pa：正在展开的那个；ch：走出来的孩子；g9：排动作用的那一份
     for (size_t i = 0; i < roots.size(); i++) {
         uint32_t k = F.get();
-        F.at(k).pj = roots[i].pj;
-        F.at(k).s = roots[i].s;
+        pa = roots[i];
+        ly.pack(F.at(k), &pa);
         F.sl.push_back(k);
         F.rc.push_back((uint32_t)i);
+        F.who.push_back((uint32_t)i);
     }
     int firstGoal = -1;
     const bool wy = windy(W);
@@ -870,52 +985,29 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
     Arr<float> s1, s2, s3;
     Arr<uint32_t> par;
     Arr<Act> act;
-    Seen seen;
-    Arr<K9> ka, kb;
+    Uniq uq;
+    Sort9 so;
     std::vector<O9> o;
-    std::vector<uint32_t> hs;  // 候选分列存
+    std::vector<uint32_t> U;  // 候选分列存；U：去重以后留下的下标
     // 按格子留前 per 名，再按（格内名次，分数）截到 w 个
     auto pick = [&](std::vector<uint32_t> &ix, int w, int B) {
-        const size_t n = ex.n;
         const uint64_t *ce = (B == 2 ? c3 : B ? c2 : c1).d();
         const float *sc = (B == 2 ? s3 : B ? s2 : s1).d();
-        ka.need(n);
-        kb.need(n);
-        K9 *a = ka.d(), *b = kb.d();
         o.clear();
-        int bt = 0;
-        while (bt < 12 && (n >> bt) > 96)
-            bt++;
-        const int sh = 64 - bt;
-        hs.assign(((size_t)1 << bt) + 1, 0);
-        auto top = [&](uint64_t v) {
-            return bt ? (size_t)(v >> sh) : (size_t)0;
-        };
-        for (size_t i = 0; i < n; i++)
-            hs[top(ce[i]) + 1]++;
-        for (size_t i = 0; i < (size_t)1 << bt; i++)
-            hs[i + 1] += hs[i];
-        for (size_t i = 0; i < n; i++)
-            a[hs[top(ce[i])]++] = {ce[i], ex[i], sc[i], (uint32_t)i};
-        for (size_t q = 0, lo = 0; q < (size_t)1 << bt; q++) {
-            size_t hi = hs[q];
-            std::sort(a + lo, a + hi, ltK);
-            for (size_t i = lo; i < hi;) {
-                size_t j = i;
+        so.run(U, ce, sc, ex.d(), [&](const K9 *i, const K9 *e) {
+            while (i < e) {
+                const uint64_t cc = i->c;
                 int k = 0;
                 float ls = 0;
-                while (j < hi && a[j].c == a[i].c) {
-                    float z = a[j].sc;
+                for (; i < e && i->c == cc; i++) {
+                    const float z = und(i->d);
                     if (k < c.per && (k == 0 || std::fabs(z - ls) > 2e-3f)) {
-                        o.push_back({(uint64_t)k++ << 32 | dsc(z), a[j].ex, z, a[j].i});
+                        o.push_back({(uint64_t)k++ << 32 | i->d, ex[i->i], z, i->i});
                         ls = z;
                     }
-                    j++;
                 }
-                i = j;
             }
-            lo = hi;
-        }  // 同一格里分数一模一样的只留一个（差别只在无关紧要的计时上）
+        });  // 同一格里分数一模一样的只留一个（差别只在无关紧要的计时上）
         if (B == 1 && !c.band.empty() &&
             (int)o.size() > w) {  // 分档保底：离人类路线远的（绕路的）也留一份，不全让近的占满
             size_t nb = c.quota.size();
@@ -1026,46 +1118,51 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                 ix.push_back((b + i)->second);
         }
     };
-    const int RB = 8;
-    Big sb;
-    sb.make((RB + 1) * st + 2 * sizeof(Node));
-    auto rb = [&](size_t k) -> Node & {
-        return *(Node *)(sb.p + k % RB * st);
-    };
-    Node &g9 = *(Node *)(sb.p + RB * st + 64);
-    for (int k = 0; k < RB; k++)
-        POIS(sb.p + k * st + us, st - us);
-    POIS((char *)&g9 + us, sizeof(Node) - us);
-    struct PD {
-        uint64_t ex;
-        uint32_t par;
+    auto sg9 = [](const S &s) {
+        const int p = s.sgP;
+        return p < 1    ? 0.f
+               : p == 1 ? 6 - s.sgT * 60
+               : p == 2 ? 6 + s.sgR * 30
+               : p == 3 ? 36.f
+               : p == 4 ? 37 + (2 - s.sgT) * 60
+                        : 160.f;
+    };  // 触碰开关全碰亮以后，门走了几帧
+    const bool slow =
+        W.skS ||
+        !W.dts
+             .empty();  // 有慢动作的房间：各个状态的一帧不一样长，展开之前先定好（step 里每一步开头也会定），和走的先后无关
+    Far far;
+    far.make(W);
+    uint64_t sx[128];  // sx：同一个父亲已经走出来的摘要
+    struct Out {
+        uint32_t i;
         Act a;
-    } pd[RB];  // 走完一步的先排着：去重表那一格取到缓存里再查，查的先后不变
+    };
+    std::vector<Out> xs;
+    const uint32_t NIL = Back::NIL;
+    std::vector<uint32_t> nwh,
+        lv;  // lv：占着的格子，从前到后；xs：这一层出了房的（父亲名次、动作），层末按名次的先后重走一遍、结算
     std::vector<Act> as;
     std::vector<uint32_t> A, B9, C9, ct, li, nsl, nrc;
     std::vector<char> in;
-    size_t want = 1024;
     for (int t = 0; t < c.T && !F.empty(); t++) {
         LSim m(W);
+        m.far = &far;
         const size_t P = F.size();
-        seen.start(want);
+        uq.clear();
         for (auto p : {&c1, &c2, &c3, &ex})
             p->n = 0;
         for (auto p : {&s1, &s2, &s3})
             p->n = 0;
         par.n = 0;
         act.n = 0;
-        size_t hd = 0, tl = 0;
-        auto out = [&] {
-            const PD &q = pd[tl % RB];
-            const Node &n = rb(tl);
-            tl++;
-            if (!seen.add(q.ex))
-                return;
-            const float st9 = 1e-5f * std::min(110.f, std::max(0.f, n.s.stam)); /* 别的都一样时留体力多的 */
-            ex.add(q.ex);
-            par.add(q.par);
-            act.add(q.a);
+        auto out = [&](const Node &n, uint64_t x, size_t i, Act a) {
+            const float st9 = 1e-5f * std::min(110.f, std::max(0.f, n.s.stam)) +
+                              (W.hasSG ? 4e-5f * sg9(n.s) : 0.f); /* 别的都一样时留体力多的 */
+            uq.cnt[Uniq::hi(x)]++;
+            ex.add(x);
+            par.add((uint32_t)i);
+            act.add(a);
             if (c.both) {
                 uint64_t C[3];
                 float Z[3];
@@ -1104,14 +1201,34 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
             } else if (c.macro)
                 c2.add(c.macro(n));
         };
-        for (size_t i = 0; i < P; i++) {
-            if (i + 2 < P)
-                pre64(&F[i + 2], st);
-            const Node &f = F[i];
+        auto fin = [&](const Node &n, uint32_t i, Act a) {
+            const int g = c.goal(n);
+            if (g != -1 && g && (int)R.goals.size() < c.maxGoals) {
+                R.goals.push_back({t, F.bk.pin(F.rc[i]), a, R.keep(n)});
+                if (firstGoal < 0)
+                    firstGoal = t;
+            }
+        };  // 出了房的：要不要、要就记下
+        const size_t nk = F.who.size();
+        xs.clear();
+        lv.clear();
+        for (size_t k = 0; k < nk; k++)
+            if (F.who[k] != NIL)
+                lv.push_back((uint32_t)k);
+        for (size_t l = 0; l < P; l++) {
+            const uint32_t k = lv[l], i = F.who[k];
+            if (l + 1 < P)
+                pre64(F.at(lv[l + 1]), st);
+            ly.open(&pa, F.at(k));
+            if (slow)
+                m.setDT(
+                    pa.s); /* 父亲按在内存里挨着的次序走，不按名次跳着读；和次序有关的几处（重复的留谁、出房的结算、不用截断时的排法）都按名次来 */
+            m.look(pa.s);
+            const Node &f = pa;
             if (paused(W, f.s))
                 as.assign(1, mk(0, 0, 0, 0)); /* 暂停中：按什么都一样 */
             else if (wy || f.s.chs) {
-                F.cp(g9, f);
+                ly.copy(&g9, &f);
                 preMove(m, g9.s);
                 gen(m, g9, as, c.op);
                 genMore(m, g9, as, c.op);
@@ -1119,13 +1236,12 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                 gen(m, f, as, c.op);
                 genMore(m, f, as, c.op);
             }
+            int sn = 0;
             for (Act ac : as) {
                 if (c.filt && !c.filt(f, ac))
                     continue;
-                if (hd - tl == (size_t)RB)
-                    out();
-                Node &n = rb(hd);
-                F.cp(n, f);
+                Node &n = ch;
+                ly.copy(&n, &f);
                 apply(m, n, ac);
                 if (n.s.dead)
                     continue;
@@ -1133,38 +1249,52 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                     fixExit(n.s);
                 if (c.prune && c.prune(n))
                     continue;
-                int g = n.s.exit ? c.goal(n) : 0;
-                if (g == -1)
+                if (n.s.exit) {
+                    xs.push_back({i, ac});
                     continue;
-                if (g) {
-                    if ((int)R.goals.size() < c.maxGoals) {
-                        R.goals.push_back({t, F.bk.pin(F.rc[i]), ac, R.keep(n)});
-                        if (firstGoal < 0)
-                            firstGoal = t;
-                    }
-                    if (g == 1)
-                        continue;
                 }
-                if (n.s.exit)
+                const uint64_t x = exact(n);
+                bool du = false;
+                for (int q = 0; q < sn; q++)
+                    du |= sx[q] == x;
+                if (du)
                     continue;
-                pd[hd % RB] = {exact(n), (uint32_t)i, ac};
-                seen.pre(pd[hd % RB].ex);
-                hd++;
+                if (sn < 128)
+                    sx[sn++] = x;
+                out(n, x, i, ac);
             }
         }
-        while (tl < hd)
-            out();
-        const size_t V = ex.n;
-        want = V + V / 4 + 1024;
-        A.resize(V);
-        for (size_t i = 0; i < V; i++)
-            A[i] = (uint32_t)i;
+        std::stable_sort(xs.begin(), xs.end(), [](const Out &a, const Out &b) { return a.i < b.i; });
+        for (size_t z = 0; z < xs.size(); z++) {
+            const uint32_t i = xs[z].i;
+            if (!z || i != xs[z - 1].i) {
+                ly.open(&pa, F.at(F.sl[i]));
+                m.look(pa.s);
+            }
+            ly.copy(&ch, &pa);
+            apply(m, ch, xs[z].a);
+            fixExit(ch.s);
+            fin(ch, i, xs[z].a);
+        }
+        uq.run(ex, par, U);
+        const size_t V = U.size();
+        auto all = [&] {
+            ct.assign(P + 1, 0);
+            for (uint32_t q : U)
+                ct[par[q] + 1]++;
+            for (size_t p = 0; p < P; p++)
+                ct[p + 1] += ct[p];
+            A.resize(V);
+            for (uint32_t q : U)
+                A[ct[par[q]]++] = q;
+        };  // 全留：按父亲名次排回来
         if (c.macro) {
+            all();
             if ((int)V > c.width / 4)
                 pickM(A, c.width);
         } else if (two && (int)V > c.width) {
             pick(A, (int)(c.width * (1 - c.share2 - (three ? c.share3 : 0))), 0);
-            in.assign(V, 0);
+            in.assign(ex.n, 0);
             for (uint32_t i : A)
                 in[i] = 1;
             pick(B9, (int)(c.width * c.share2), 1);
@@ -1181,39 +1311,56 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
             }
         } else if ((int)V > c.width)
             pick(A, c.width, 0);
-        // 选中的真正走出来：按上一帧的状态归堆，没有后代的格子先腾出来；最后一个孩子就地走，所以一块池子够用
+        else
+            all();
+        // 选中的真正走出来：按上一帧的状态归堆，没有后代的格子先腾出来；摊开以后原来那格也腾出来，所以一块池子够用
         const size_t C = A.size();
         ct.assign(P + 1, 0);
         for (uint32_t q : A)
             ct[par[q] + 1]++;
         li.resize(C);
-        for (size_t p = 0; p < P; p++) {
-            if (!ct[p + 1]) {
-                F.fre.push_back(F.sl[p]);
-            }
-        }
+        F.fre.clear();
+        for (size_t k = nk; k-- > 0;)
+            if (F.who[k] == NIL || !ct[F.who[k] + 1])
+                F.fre.push_back((uint32_t)k);
         for (size_t p = 0; p < P; p++)
             ct[p + 1] += ct[p];
         for (size_t j = 0; j < C; j++)
             li[ct[par[A[j]]]++] = (uint32_t)j;
         nsl.resize(C);
         nrc.resize(C);
-        for (size_t p = 0, u = 0; p < P; p++) {
+        nwh.assign(nk, NIL);
+        for (size_t l = 0; l < P; l++) {
+            const uint32_t k9 = lv[l], p = F.who[k9];
+            if (l + 12 < P)
+                _mm_prefetch((const char *)&F.bk.r[F.rc[F.who[lv[l + 12]]]], _MM_HINT_T0);
+            if (l + 5 < P) {
+                const uint32_t g = F.bk.r[F.rc[F.who[lv[l + 5]]]].par;
+                if (g != NIL)
+                    _mm_prefetch((const char *)&F.bk.r[g], _MM_HINT_T0);
+            } /* 回溯记录：先取自己的，过几个再取它上一条的 */
+            size_t u = p ? ct[p - 1] : 0;
             const size_t v = ct[p];
             if (u < v) {
-                if (v < C)
-                    pre64(&F[par[A[li[v]]]], st);
-                const uint32_t s0 = F.sl[p];
+                if (l + 1 < P)
+                    pre64(F.at(lv[l + 1]), st);
+                ly.open(&pa, F.at(k9));
+                m.look(pa.s);
+                F.fre.push_back(k9);
                 for (; u < v; u++) {
-                    const uint32_t j = li[u], q = A[j];
-                    uint32_t k = s0;
+                    const uint32_t j = li[u], q = A[j], k = F.get();
+                    Node *n = &pa;
                     if (u + 1 < v) {
-                        k = F.get();
-                        F.cp(F.at(k), F.at(s0));
+                        ly.copy(&ch, &pa);
+                        n = &ch;
                     }
-                    apply(m, F.at(k), act[q]);
+                    apply(m, *n, act[q]);
                     if (c.see)
-                        c.see(j, F.at(k));
+                        c.see(j, *n);
+                    ly.pack(F.at(k), n);
+                    if (k >= nwh.size())
+                        nwh.resize(k + 1, NIL);
+                    nwh[k] = j;
                     nsl[j] = k;
                     nrc[j] = F.bk.mk(F.rc[p], act[q]);
                 }
@@ -1222,6 +1369,7 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
         }
         F.sl.swap(nsl);
         F.rc.swap(nrc);
+        F.who.swap(nwh);
         if (c.hook)
             c.hook(t, F);
         if (firstGoal >= 0 && t >= firstGoal + c.stopAfterGoal)

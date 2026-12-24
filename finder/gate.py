@@ -22,7 +22,7 @@ def one(a):
             for _ in range(80):
                 r = s.ask(
                     dict(
-                        req(H[i:], ch, death_cause=True),
+                        req(H[i:], ch, death_cause=True, rows='last'),
                         stop_on_death=not tol,
                         set={k: v for k, v in pl.items() if k not in _g['bad']},
                     )
@@ -36,7 +36,7 @@ def one(a):
                     _g['bad'].add(m[1])
                     continue
                 break
-        f0 = r['frames'][0][0]
+        f0 = r['frames'][-1][0] - r['count'] + 1
         d = [v[0] - f0 for v in r['events'] if v[1] == 'death']
         g = round((Tend - ti - r['time']) / T)
         if [r['stop'], r['detail']] == end and len(d) <= nd:
@@ -53,6 +53,28 @@ def one(a):
 
 
 def gate(ch, H, st, tol, step=30, Ls=(1, 2, 3), threads=6, lo=0, hi=1 << 30, pool=None):
+    """同一份稿子、同一个起点、同一个模拟器，同样的问法只问一次，记在 work/ext/ 里：断了接着跑、换个输出目录跑都不用重问"""
+    q = [[os.path.getsize(p), int(os.path.getmtime(p))] for p in (SIM, st)]
+    k = hashlib.sha1(json.dumps([ch, pack(H), bool(tol), step, list(Ls), lo, min(hi, len(H)), q]).encode()).hexdigest()[
+        :16
+    ]
+    p = f"{os.environ.get('EXTD', WORK + '/ext')}/gate_{ch}_{k}.json"
+    try:
+        return [dict(g, 早={int(L): v for L, v in g['早'].items()}) for g in json.load(open(p))]
+    except Exception:
+        pass
+    o = ask(ch, H, st, tol, step, Ls, threads, lo, hi, pool)
+    if not any('错' in v for g in o for v in g['早'].values()):
+        try:
+            t = f'{p}.{os.getpid()}'
+            json.dump(o, open(t, 'w'), ensure_ascii=False)
+            os.replace(t, p)
+        except OSError:
+            pass
+    return o
+
+
+def ask(ch, H, st, tol, step, Ls, threads, lo, hi, pool):
     with Sim(st) as s:
         r = s.ask(dict(req(H, ch), stop_on_death=not tol))
         F, Tm = r['frames'], r['times']

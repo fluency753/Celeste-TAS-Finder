@@ -78,7 +78,14 @@ class Relay:
         json.dump(J, open(f'{s.tmp}/j.json', 'w'))
         r = subprocess.run([FP, f'{s.tmp}/j.json', f'{s.tmp}/o.jsonl'], capture_output=True, text=True, cwd=ROOT)
         if r.returncode:
-            return dict(n=N, err=(r.stderr or '')[-200:].strip() or f'码 {r.returncode}'), []
+            return (
+                dict(
+                    n=N,
+                    err=(r.stderr or '')[-200:].strip() or f'码 {r.returncode}',
+                    **({'没搜成': r.returncode} if r.returncode < 0 else {}),
+                ),
+                [],
+            )
         q = json.loads(r.stdout.strip().splitlines()[-1])
         q['n'] = N
         return q, [json.loads(l) for l in open(f'{s.tmp}/o.jsonl')]
@@ -258,7 +265,15 @@ def wrel(a):
     except Exception as x:
         import traceback
 
-        o = dict(ch=ch, k=k, bad=repr(x)[:300], trace=traceback.format_exc()[-900:], levels=[], hits=[])
+        o = dict(
+            ch=ch,
+            k=k,
+            bad=repr(x)[:300],
+            trace=traceback.format_exc()[-900:],
+            levels=[],
+            hits=[],
+            **({'没搜成': 1} if lost(x) else {}),
+        )
     o['sec'] = round(runsec() - t0, 1)
     json.dump(o, open(f'{PO}/rel/{z.tag or ch}_{k}.json', 'w'), ensure_ascii=False)
     return o
@@ -311,8 +326,12 @@ def main():
         ks = [int(k) for k in z.ks.split(',')]
     os.makedirs(f'{PO}/rel', exist_ok=True)
     with ProcessPoolExecutor(int(os.environ.get('JOB_THREADS', 1))) as ex:
+        g9 = 0
         for o in ex.map(wrel, [(z.ch, st, H, k, tol, plan, z) for k in ks]):
             print(tell(o), flush=True)
+            g9 += gone(o)
+    if g9:
+        sys.exit(7)
 
 
 if __name__ == '__main__':

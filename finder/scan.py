@@ -118,6 +118,7 @@ def scan_room(a):
             )['results']
             PL = {x: r.get('player') for x, r in zip(sorted(set(starts) | more), R)}
             X = ext.load(ch, st, H, tol, z.tag)
+            X['ch'] = ch
             X['sp'] = ext.spload(ch, st, H, e, ih, tol, z.tag) if 'spx=0' not in (z.x or '').split(',') else None
             cuts = [m[2] + 2 for m in mh if m[2] and m[2] + 2 < len(H)]
             PZ = ext.pauses(X, Tm)
@@ -241,6 +242,7 @@ def scan_room(a):
                 [shutil.copy(f'{tmp}/{q}', f'{dj}/{q}') for q in os.listdir(tmp) if '.trk' in q]
                 open(f'{dj}/j.json', 'w').write(json.dumps(J).replace(tmp, dj))
                 json.dump({str(k9): v9 for k9, v9 in info.items()}, open(f'{dj}/info.json', 'w'))
+                SR.close()
                 return j, out, 0
             json.dump(J, open(f'{tmp}/j.json', 'w'))
             r = subprocess.run([FP, f'{tmp}/j.json', f'{tmp}/o.jsonl'], capture_output=True, text=True, cwd=ROOT)
@@ -269,7 +271,9 @@ def scan_room(a):
                     er += [l for l in (r1.stderr or '').splitlines() if '模型不合' in l]
                 open(f'{tmp}/o.jsonl', 'w').write('\n'.join(ol) + '\n')
                 print(f'程序崩过：{ch} {j} {name}，补跑了 {len(mis)} 个窗口，还崩的（起点计时）{bad9}', flush=True)
-                out.append(dict(ch=ch, j=j, room=name, 崩=bad9, 补跑=len(mis)))
+                out.append(
+                    dict(ch=ch, j=j, room=name, 崩=bad9, 补跑=len(mis), **({'没搜成': len(bad9)} if bad9 else {}))
+                )
             for q in Q:
                 a, N, ex, idx, ig = info[q['w']]
                 w = dict(ch=ch, j=j, room=name, a=a, igt=ig, N=N, ex=ex)
