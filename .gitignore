@@ -4,9 +4,10 @@ __pycache__/
 /work/
 /out/
 /cpp/fp
-# 模拟器、地图、快照、按键稿都不进仓库
+# 模拟器、地图、快照不进仓库，按键稿只有 bench 里的题
 /sim/
 *.bin
 *.map
 *.state
 *.tas
+!/bench/**/*.tas

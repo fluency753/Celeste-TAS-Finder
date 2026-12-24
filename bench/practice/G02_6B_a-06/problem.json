@@ -1,0 +1,26 @@
+{
+ "id": "G02",
+ "chapter": "6B",
+ "rooms": [
+  "a-06"
+ ],
+ "room_index": [
+  6,
+  6
+ ],
+ "old_tas": "旧稿.tas",
+ "old_inputs": "旧稿.json",
+ "start": "starts/6B.json",
+ "start_line": 12,
+ "frames": [
+  2035,
+  2722
+ ],
+ "clock": 11488,
+ "end": [
+  "cutscene",
+  "Celeste.HeartGem"
+ ],
+ "map_sid": "Celeste/6-Reflection",
+ "map_side": "B"
+}

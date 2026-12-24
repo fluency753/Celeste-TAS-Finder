@@ -99,9 +99,14 @@ python3 finder/find.py 8B --tas /tmp/8B_old.tas --rooms c-04 --stages win,chain 
 
 见 [docs/how-it-works.md](docs/how-it-works.md)。
 
+## 题库
+
+[bench](bench/README.md) 里有 20 道题，给 LLM 和别的优化程序比赛用：给一份旧稿，圈出几间房，换一种更快的走法。这些改法找帧程序自己几乎找不到。
+
 ## 来历和许可
 
 - 代码按 [MIT](LICENSE) 许可。
 - `cpp/lite2.hpp` 是轻量物理模型：规则对照反编译的游戏代码读出来，用 C++ 重写，这里没有游戏原代码。玛德琳那部分，开发者自己公开过：[NoelFB/Celeste](https://github.com/NoelFB/Celeste)。
 - `finder/tas.py` 的摇杆换算照 [CelesteTAS](https://github.com/EverestAPI/CelesteTAS-EverestInterop)（MIT）写。
-- 这里不带游戏文件、地图、快照和模拟器，也不带任何 `.tas`。《蔚蓝》的版权归 Maddy Makes Games。
+- 这里不带游戏文件、地图、快照和模拟器。《蔚蓝》的版权归 Maddy Makes Games。
+- `.tas` 只有 `bench` 里那些题。它们是人类 TASer 的作品，原样取自 [VampireFlower/CelesteTAS](https://github.com/VampireFlower/CelesteTAS)，不在上面的 MIT 许可里。

@@ -1,0 +1,26 @@
+{
+ "id": "F01",
+ "chapter": "2A",
+ "rooms": [
+  "6"
+ ],
+ "room_index": [
+  15,
+  15
+ ],
+ "old_tas": "旧稿.tas",
+ "old_inputs": "旧稿.json",
+ "start": "starts/2A.json",
+ "start_line": 8,
+ "frames": [
+  2234,
+  2477
+ ],
+ "clock": 4998,
+ "end": [
+  "cutscene",
+  "end_oldsite_awake"
+ ],
+ "map_sid": "Celeste/2-OldSite",
+ "map_side": "A"
+}

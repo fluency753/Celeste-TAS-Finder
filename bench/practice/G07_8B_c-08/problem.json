@@ -1,0 +1,27 @@
+{
+ "id": "G07",
+ "chapter": "8B",
+ "rooms": [
+  "c-08",
+  "c-07"
+ ],
+ "room_index": [
+  20,
+  21
+ ],
+ "old_tas": "旧稿.tas",
+ "old_inputs": "旧稿.json",
+ "start": "starts/8B.json",
+ "start_line": 9,
+ "frames": [
+  6662,
+  7130
+ ],
+ "clock": 7235,
+ "end": [
+  "cutscene",
+  "Celeste.HeartGem"
+ ],
+ "map_sid": "Celeste/9-Core",
+ "map_side": "B"
+}

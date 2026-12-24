@@ -1,0 +1,27 @@
+{
+ "id": "F08",
+ "chapter": "3B",
+ "rooms": [
+  "12",
+  "16"
+ ],
+ "room_index": [
+  15,
+  16
+ ],
+ "old_tas": "旧稿.tas",
+ "old_inputs": "旧稿.json",
+ "start": "starts/3B.json",
+ "start_line": 11,
+ "frames": [
+  3423,
+  3832
+ ],
+ "clock": 5181,
+ "end": [
+  "cutscene",
+  "Celeste.HeartGem"
+ ],
+ "map_sid": "Celeste/3-CelestialResort",
+ "map_side": "B"
+}

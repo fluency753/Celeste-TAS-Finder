@@ -1,0 +1,27 @@
+{
+ "id": "F02",
+ "chapter": "3A",
+ "rooms": [
+  "08-d",
+  "06-d"
+ ],
+ "room_index": [
+  47,
+  48
+ ],
+ "old_tas": "旧稿.tas",
+ "old_inputs": "旧稿.json",
+ "start": "starts/3A.json",
+ "start_line": 17,
+ "frames": [
+  8764,
+  9311
+ ],
+ "clock": 11416,
+ "end": [
+  "cutscene",
+  "CS03_Ending"
+ ],
+ "map_sid": "Celeste/3-CelestialResort",
+ "map_side": "A"
+}

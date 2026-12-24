@@ -1,0 +1,27 @@
+{
+ "id": "F05",
+ "chapter": "7A",
+ "rooms": [
+  "e-05",
+  "e-06"
+ ],
+ "room_index": [
+  41,
+  42
+ ],
+ "old_tas": "旧稿.tas",
+ "old_inputs": "旧稿.json",
+ "start": "starts/7A.json",
+ "start_line": 27,
+ "frames": [
+  10914,
+  11492
+ ],
+ "clock": 23251,
+ "end": [
+  "cutscene",
+  "ch7_summit"
+ ],
+ "map_sid": "Celeste/7-Summit",
+ "map_side": "A"
+}
