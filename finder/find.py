@@ -29,7 +29,7 @@ def cli():
     p.add_argument('--out', required=True)
     p.add_argument('--all', action='store_true')
     p.add_argument('--seed', type=int, default=0)
-    p.add_argument('--stages', default='win,reset,chain,cross,fine,wide,seed')
+    p.add_argument('--stages', default='win,reset,chain,cross,fine,wide,near,seed')
     p.add_argument('--no-gate', action='store_true')
     p.add_argument('--no-climb', action='store_true')
     p.add_argument('--id', default='')
@@ -53,6 +53,9 @@ import tasfile
 from scan import *
 from concurrent.futures import wait, FIRST_COMPLETED
 
+CLSEED = tuple(
+    int(x) for x in os.environ.get('CLSEED', '1,5').split(',')
+)  # 接着磨用哪几个种子。以前用“第几份改好的稿子”，同一份稿子每次磨的都不一样
 BASIC = ['--stride', '60', '--hor', '330', '--width', '40000', '--sec', '400', '--mout', '500', '--M', '8', '--B', '18']
 FINE = [
     '--stride',
@@ -72,6 +75,24 @@ FINE = [
     '--x',
     'cx=.25,cy=.25,cvx=2.5,cvy=3.75',
 ]
+NEAR = [
+    '--stride',
+    '10',
+    '--hor',
+    '160',
+    '--width',
+    '400000',
+    '--sec',
+    '1200',
+    '--mout',
+    '900',
+    '--M',
+    '8',
+    '--B',
+    '10',
+    '--x',
+    'cx=.5,cy=.5,cvx=2.5,cvy=3.75,mc=3,mv=20,mcs=.8,W2=100000,tw=35',
+]  # 离底稿近的短窗：每 10 帧开一个，看 160 帧，只离底稿十来像素。头 35 帧多留、名额按大格子平分，先吃亏几十帧再赚回来的走法才不会被挤掉
 WIDE = [
     '--stride',
     '60',
@@ -635,6 +656,16 @@ def main():
                     ],
                 )
             )
+        elif k == 'near':
+            stages.append(
+                (
+                    k,
+                    [
+                        ('scan', None, (ch, st, H, j, tol, plan, ns(NEAR + c, ZZ.seed)))
+                        for j, c in sorted(chunks(60), key=lambda x: -worth(*x))
+                    ],
+                )
+            )
         elif k == 'wide':
             stages.append(
                 (
@@ -786,21 +817,22 @@ def main():
                 tt = lambda i: round((t2[min(max(i, 0), len(t2)) - 1] if i > 0 else 0) / T)
                 g0, g1 = max(tt(a0), tt(q['a']) - 300), min(tt(b0), tt(e2) + 30)
                 for g in range(g0, g1 + 1, 120):
-                    x9 = (
-                        'scan',
-                        None,
-                        (
-                            ch,
-                            st,
-                            F,
-                            j,
-                            tol,
-                            pl,
-                            ns(BASIC + ['--igt', f'{g}-{min(g + 119, g1)}'], ZZ.seed + len(TOPS), pl, len(F) - len(H)),
-                        ),
-                    )
-                    if not did(key('climb', x9), x9):
-                        QC.append(('climb', x9))
+                    for sd9 in CLSEED:
+                        x9 = (
+                            'scan',
+                            None,
+                            (
+                                ch,
+                                st,
+                                F,
+                                j,
+                                tol,
+                                pl,
+                                ns(BASIC + ['--igt', f'{g}-{min(g + 119, g1)}'], ZZ.seed + sd9, pl, len(F) - len(H)),
+                            ),
+                        )
+                        if not did(key('climb', x9), x9):
+                            QC.append(('climb', x9))
             print(f"[{round(runsec() - TBEG)}s] {room(q['a'])} 比原稿快 {q['g']} 帧，换成新底稿接着磨", flush=True)
 
     def take():  # 先把每个窗口都搜一遍，再“接着磨”和别的搜法轮着来

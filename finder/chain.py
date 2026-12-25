@@ -128,7 +128,7 @@ class Chain(Relay):
                 chain=1,
                 ax=ax,
                 sg=sg,
-                maxd=max([f[6] for f in F[e : ih + 1] if f[6] is not None] or [1]),
+                maxd=max([f[6] for f in F[e : ih + 1] if f[6] is not None] + ([d0st(s.st)] if not e else []) or [1]),
                 core=s.ch[0] == '8',
                 rows=(
                     [[float(v or 0) for v in F[i][1:5]] for i in idx]

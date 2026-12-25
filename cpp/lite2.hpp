@@ -50,12 +50,14 @@ struct Spike {
     R r;
     int dir;
     int at = 0;
+    int od = 0;
 };  // 0 up 1 down 2 left 3 right
 struct Spr {
     float x, y;
     int o;
     bool use;
     int at = 0;
+    int od = 0;
 };  // 0 floor 1 wallLeft 2 wallRight
 // 追踪怪自己算的那一份（规则在 seek.inc）：位置、零头、速度、上次见到人在哪、协程还等多久、各状态自己的计时；ph 协程走到第几步，fl 见 seek.inc，rn 挑过几次巡逻点，bc 弹跳框是哪一种。SKB：慢动作倍率、两个正弦、关卡时钟
 #define RARE9 __attribute__((noinline, cold))  // 只有少数房间用得到的：不许塞进每步都走的那段里，免得拖慢别的房间
@@ -79,6 +81,10 @@ struct OSB {
     float tr = 1, ta = 0, x = 0, y = 0, cx = 3, spd = 0, off = -48, yap = 100, wt = 0, an = 0;
     int8_t st = 4, ph = 0, ai = 0, af = 0;
     uint8_t fl = 0;
+};
+// 弹跳球看的钟：进房起关卡走了多少时间（t 这一帧末，p 上一帧末）
+struct BCK {
+    float t = 0, p = 0;
 };
 // 雪球自己算的那一份（规则在 snow.inc）：位置、正弦的中心高、正弦走到哪、出屏幕以后等了多久、标记
 struct SNB {
@@ -402,6 +408,8 @@ struct World {
     bool gtOn = false, skS = false, skPre = true;
     int skN = 0;
     SKB skE{}, skA{};
+    bool bcS = false;
+    std::vector<float> bcC;  // bcS：弹跳球照时钟查表；bcC 底稿每一行末的钟
     bool snS = false;
     SNB snE, snA;
     std::vector<R> wat;  // snS：雪球照规则算（snE、snA 进房和窗口起点那一刻；wat 叫它出来的触发区）
@@ -704,9 +712,13 @@ struct World {
                 return a ? a->get(k) : nullptr;
             };
             if (t == "spinner") {
+                spOd.push_back(ord9);
                 spin.push_back({x, y});
                 auto p = at("attachToSolid");
                 spAt.push_back(p && p->b);
+            } else if (t == "npc") {
+                if (auto p = at("npc"); p && p->t == JV::STR && p->s == "evil_05" && rm == "c-00")
+                    tfY = (float)(my + 180);
             } else if (t == "blackGem")
                 hrt.push_back({x, y});
             else if (t == "towerviewer")
@@ -884,15 +896,20 @@ struct World {
                 if (auto p = at("playerCanUse"))
                     u = p->b;
                 springs.push_back({x, y, t == "spring" ? 0 : t == "wallSpringLeft" ? 1 : 2, u});
-            } else if (t == "spikesUp")
+                springs.back().od = ord9;
+            } else if (t == "spikesUp") {
                 spikes.push_back({{x, y - 3, w, 3}, 0});
-            else if (t == "spikesDown")
+                spikes.back().od = ord9;
+            } else if (t == "spikesDown") {
                 spikes.push_back({{x, y, w, 3}, 1});
-            else if (t == "spikesLeft")
+                spikes.back().od = ord9;
+            } else if (t == "spikesLeft") {
                 spikes.push_back({{x - 3, y, 3, h}, 2});
-            else if (t == "spikesRight")
+                spikes.back().od = ord9;
+            } else if (t == "spikesRight") {
                 spikes.push_back({{x, y, 3, h}, 3});
-            else if (t == "touchSwitch")
+                spikes.back().od = ord9;
+            } else if (t == "touchSwitch")
                 sw.push_back({x, y});
             else if (t == "swapBlock") {
                 if (sbs.size() < 9) {
@@ -1094,6 +1111,8 @@ struct World {
                 return true;
         return false;
     }  // 别的房间
+    float tfY = 0;          // 神庙里自己往下落的那条线（5A c-00），0 是没有
+    std::vector<int> spOd;  // 每颗圆刺在房间实体里排第几
     static bool spinHit(float sx, float sy, float x, float y, float w, float h) {
         return hit(x, y, w, h, sx - 8, sy - 3, 16, 4) || cirHit(sx, sy, x, y, w, h);
     }
@@ -1200,7 +1219,8 @@ enum {
     LAUNCH = 7,
     PICKUP = 8,
     DREAM = 9,
-    STAR = 19
+    STAR = 19,
+    TFALL = 20
 };
 static const int SFN = 27;  // 碰到羽毛后第 27 帧发射（动画 + 0.1 秒）
 struct S {
@@ -1364,6 +1384,7 @@ struct S {
         SKB sk9;
         OSB os9;
         SNB sn9;
+        BCK bc9;
     };  // 河豚、追踪怪、大堂经理不会在同一间：共用一块地方
     float fbP[10] = {0}, fbM = 1;
     uint16_t fbB[10] = {0};
@@ -1410,8 +1431,8 @@ struct S {
     static inline int nsg = 0;
     static inline size_t sg[32][2] =
         {};  // on：这间房有哪几种机关（按位），算去重摘要时没有的不查；sg：这间房真用得到的几段 [起, 止)，存状态时只存这些
-    static inline bool SK = false, OS = false,
-                       SN9 = false;  // 这一间追踪怪（大堂经理）自己算，pf 那一块存的是 sk9（os9）
+    static inline bool SK = false, OS = false, SN9 = false,
+                       BC = false;  // 这一间追踪怪（大堂经理）自己算，pf 那一块存的是 sk9（os9）
     S() {}
     S(const S &o) { std::memcpy((void *)this, (const void *)&o, std::min(CP, sizeof(S))); }
     S &operator=(const S &o) {
@@ -1452,6 +1473,9 @@ inline void setCP(const World &W) {
     S::OS = W.osS;
     if (W.osS)
         up(true, offsetof(S, os9) + sizeof(OSB), offsetof(S, os9));
+    S::BC = W.bcS;
+    if (W.bcS)
+        up(true, offsetof(S, bc9) + sizeof(BCK), offsetof(S, bc9));
     S::SN9 = W.snS;
     if (W.snS)
         up(true, offsetof(S, sn9) + sizeof(SNB), offsetof(S, sn9));
@@ -1886,7 +1910,7 @@ struct LSim {
         if (far) {
             for (size_t i = 0; i < W.bump.size() && i < 20; i++)
                 if (!s.brF[i] && !(far->bits(far->bm, (int)hx, (int)ht) >> i & 1)) {
-                    auto b = W.bAt((int)i, s.igt - s.t0 - W.bOff + W.trkOff);
+                    auto b = bNow(s, (int)i);
                     float ex = b.first - std::max(hx, std::min(b.first, hx + hw)),
                           ey = b.second - std::max(ht, std::min(b.second, ht + hh));
                     if (ex * ex + ey * ey < 144.f)
@@ -1915,6 +1939,31 @@ struct LSim {
 #define SPH9 spHit
 #define TD9 = 1 << 28
 #endif
+    // 弹跳球这一刻在哪。钟和底稿那一行一样就照表；不一样就找钟对得上的那两行，中间取比例
+    RARE9 std::pair<float, float> bClk(const S &s, int i, int r) const {
+        const auto &C = W.bcC;
+        const int n = (int)C.size();
+        const float t = W.bOff ? s.bc9.p : s.bc9.t;
+        int q = std::max(0, std::min(n - 1, r));
+        if (C[q] == t)
+            return W.bAt(i, r);
+        while (q > 0 && C[q] > t)
+            q--;
+        while (q + 1 < n && C[q + 1] <= t)
+            q++;
+        const auto a = W.bAt(i, q);
+        if (q + 1 >= n || !(C[q + 1] > C[q]))
+            return a;
+        const auto b = W.bAt(i, q + 1);
+        const float f = std::max(0.f, (t - C[q]) / (C[q + 1] - C[q]));
+        if (std::fabs(b.first - a.first) + std::fabs(b.second - a.second) > 24)
+            return a;
+        return {a.first + (b.first - a.first) * f, a.second + (b.second - a.second) * f};
+    }
+    std::pair<float, float> bNow(const S &s, int i) const {
+        const int r = s.igt - s.t0 - W.bOff + W.trkOff;
+        return W.bcS ? bClk(s, i, r) : W.bAt(i, r);
+    }
     // ---- 实心
     bool DYN9(const S &s, float x, float y, float w, float h, long long skip = 0) const {
         if (noR(Far::SOL, x, y, w, h))
@@ -4333,6 +4382,10 @@ struct LSim {
     }
     void player(S &s) const {
         const In &in = cur;
+        if (W.tfY > 0 && s.y > W.tfY && !s.bhk && s.st != TFALL && !onGr(s, s.x, s.y)) {
+            setState(s, TFALL);
+            s.atN = 0;
+        }  // 那边的 Badeline 比人先更新
         if (s.jr && (s.vx != 0 || s.vy != 0))
             s.jr = false;
         s.ctd = 0;
@@ -4493,6 +4546,8 @@ struct LSim {
                 r = attUpd(s);
             else if (s.st == DUM)
                 r = dumUpd(s);
+            else if (s.st == TFALL)
+                r = tfUpd(s);
             else if (s.st == STAR) {
                 r = starUpd(s);
                 if (s.dead)
@@ -4648,6 +4703,8 @@ struct LSim {
                 else if (at >= 30 && at < 40)
                     s.mb[at - 30].tr = true;
             };  // 踩到长在平台上的弹簧，会惊动平台
+            const int x90 = s.x, y90 = s.y;
+            int od9 = -1;
             if (!no(s, Far::SPR))
                 for (auto &p0 : W.springs) {
                     if (!p0.use)
@@ -4677,6 +4734,7 @@ struct LSim {
                             s.vy = s.varS = -185;
                             s.duck = dk;
                             s.scaleY = 1.5f;
+                            od9 = p0.od;
                             if (p0.at >= 200)
                                 fgTrig(s, p0);
                             else
@@ -4710,6 +4768,7 @@ struct LSim {
                             s.vy = s.varS = -140;
                             s.duck = dk;
                             s.scaleY = 0.5f;
+                            od9 = p0.od;
                             if (p0.at >= 200)
                                 fgTrig(s, p0);
                             else
@@ -4717,6 +4776,10 @@ struct LSim {
                         }
                     }
                 }
+            if (od9 >= 0 && (s.x != x90 || s.y != y90) && sprDie(s, od9)) {
+                die(s);
+                return;
+            }
             if (W.osS) {
                 if (osHit(s, hx, ht, hw, hh))
                     return;
@@ -4752,7 +4815,7 @@ struct LSim {
                 }
                 if (!(bm9 >> i & 1))
                     continue;
-                auto b = W.bAt(i, s.igt - s.t0 - W.bOff + W.trkOff);
+                auto b = bNow(s, (int)i);
                 float nx = std::max(hx, std::min(b.first, hx + hw)), ny = std::max(ht, std::min(b.second, ht + hh)),
                       ex = b.first - nx, ey = b.second - ny;
                 if (ex * ex + ey * ey < 144.f) {
@@ -5376,6 +5439,48 @@ struct LSim {
             }
     }
     // 碰到首领：被吸过去
+    // 同一帧里被弹簧挪了位置以后，排在它后面的刺、圆刺按新位置判：od 是弹簧在房间实体里排第几。录下来的会动的刺不知道排第几，都判
+    __attribute__((noinline, cold)) bool sprDie(const S &s, int od) const {
+        const float hh = s.duck ? 4 : 9, ht = s.duck ? s.y - 6 : s.y - 11, hx = s.x - 4;
+        for (auto &k : W.spikes)
+            if (k.od > od || !k.od) {
+                R r = spk(s, k);
+                if (hit(hx, ht, 8, hh, r.x, r.y, r.w, r.h) && (k.dir == 0   ? (s.vy >= 0 && ht + hh <= r.y + 3)
+                                                               : k.dir == 1 ? s.vy <= 0
+                                                               : k.dir == 2 ? s.vx >= 0
+                                                                            : s.vx <= 0))
+                    return true;
+            }
+        for (size_t i = 0; i < W.spin.size(); i++)
+            if ((i >= W.spOd.size() || W.spOd[i] > od) && std::fabs(W.spin[i].first - s.x) < 24 &&
+                std::fabs(W.spin[i].second - s.y) < 32 && spOn(s, (int)i, s.igt) &&
+                World::spinHit(W.spin[i].first, W.spin[i].second, hx, ht, 8, hh))
+                return true;
+        return aspHit(s, hx, ht, 8, hh) ||
+               (W.osS ? osTrk(s, hx, ht, 8, hh) : W.trkHit(s.igt - 1 - s.t0 + W.trkOff, hx, ht, 8, hh));
+    }
+    // TempleFall：竖着每帧加 3.75、最多 320，横着往房间左沿 160 像素处靠；落地横速清零，等 60 帧再放人
+    __attribute__((noinline, cold)) int tfUpd(S &s) const {
+        s.face = 1;
+        if (!s.og) {
+            const float d = W.bl + 160 - s.x;
+            s.vx = appr(s.vx, 54.000004f * (std::fabs(d) > 4 ? sgn(d) : 0), 325.f * DT);
+            s.vy = appr(s.vy, 320.f, 225.f * DT);
+        }
+        if (!s.atN) {
+            if (s.og) {
+                s.vx = 0;
+                s.scaleY = 0.7f;
+                s.atN = 1;
+            }
+            return TFALL;
+        }
+        if (++s.atN > 60) {
+            s.bhk = 1;
+            return NORMAL;
+        }
+        return TFALL;
+    }
     int attUpd(S &s) const {
         if (s.atN < 200)
             s.atN++;
@@ -8072,6 +8177,10 @@ struct LSim {
             osNew(s);
         if (W.snS && (s.sn9.fl & NPD))
             snNew(s);
+        if (W.bcS) {
+            s.bc9.p = s.bc9.t;
+            s.bc9.t += DT;
+        }
         s.igt++;
         struct Fz {
             S &s;

@@ -317,11 +317,43 @@ def first_room(st):
     return (json.load(open(st)).get('level') or {}).get('room') or '起点'
 
 
+_bs = {}
+
+
+def _base(st):
+    """起点本身是检查点的：模拟器不认套两层的，拆成里面那份快照、它的按键、暂停菜单有没有 Mod 选项"""
+    k = (st, _sig(st))
+    if k not in _bs:
+        raw = open(st).read()
+        _bs.clear() if len(_bs) > 3 else None
+        if '"celeste-sim-checkpoint/1"' in raw[:200]:
+            d = json.loads(raw)
+            _bs[k] = (
+                json.dumps(d['base']),
+                expand(d['inputs']),
+                ',"mod_options":' + json.dumps(d['mod_options']) if d.get('mod_options') is not None else '',
+            )
+        else:
+            _bs[k] = (raw, [], '')
+    return _bs[k]
+
+
+def d0st(st):  # 起点是检查点的：那一刻有几个冲刺。第一帧就冲的，从后面几帧里数不出来
+    d = json.load(open(st))
+    return ((d.get('player') or {}).get('dashes') or 0) if 'checkpoint' in str(d.get('format')) else 0
+
+
 def ckpt(st, fr, path):
     _ck.add(path)
+    raw, pre, mo = _base(st)
     with open(path, 'w') as f:
         f.write(
-            '{"format":"celeste-sim-checkpoint/1","inputs":' + json.dumps(pack(fr)) + ',"base":' + open(st).read() + '}'
+            '{"format":"celeste-sim-checkpoint/1","inputs":'
+            + json.dumps(pack(pre + list(fr)))
+            + mo
+            + ',"base":'
+            + raw
+            + '}'
         )
     return path
 

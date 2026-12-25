@@ -712,6 +712,34 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     seekWorld(W, get);
     oshWorld(W, get);
     snowWorld(W, get);
+    auto bcMk = [&]() {
+        W.bcS = false;
+        W.bcC.clear();
+        if (!W.bT.empty() && !W.dts.empty() && !W.skS && !W.osS && !W.snS && !W.pfN) {
+            std::vector<char> pz((size_t)W.dts.size() + 2, 0);
+            if (auto z = get("pzp"))
+                for (auto &u : z->a)
+                    if (u.a[0].n > 0 && u.a[0].n < pz.size())
+                        pz[(size_t)u.a[0].n] = 1;
+            if (auto z = get("pz"))
+                for (auto &u : z->a)
+                    if (u.a[0].n > 0 && u.a[0].n + bso < pz.size())
+                        pz[(size_t)u.a[0].n + bso] = 1;
+            W.bcC.push_back(0);
+            for (size_t q = 0; q < W.dts.size(); q++)
+                W.bcC.push_back(pz[q + 1] ? W.bcC.back() : W.bcC.back() + W.dts[q]);
+            W.bcS = true;
+        }
+        lite::setCP(W);
+    };  // 底稿每一行末的钟：照模型自己走的办法加，没错开时一位都不差；暂停的那几行不走
+    auto bcAt = [&](S &s, int r) {
+        if (W.bcS) {
+            const int n = (int)W.bcC.size() - 1;
+            s.bc9.t = W.bcC[std::max(0, std::min(n, r))];
+            s.bc9.p = W.bcC[std::max(0, std::min(n, r - 1))];
+        }
+    };
+    bcMk();
     const int ho = heldWorld(W, get);
     auto bs9 = [&](S &q, int lt, bool w9, const JV &pl) {
         q.rfk = F(w9 ? "rfa" : "rfe", 0) != 0;
@@ -851,6 +879,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             seekState(s0[w].s, W, get, w || a == e);
             oshState(s0[w].s, W, w || a == e);
             snowState(s0[w].s, W, w || a == e);
+            bcAt(s0[w].s, w ? bso : 0);
             if (w)
                 if (auto z = get("lax")) {
                     s0[w].s.laOn = true;
@@ -996,6 +1025,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                                     W.snS = sn8;
                                     if (sn8)
                                         q.s.sn9 = W.snA;
+                                    bcAt(q.s, bso);
                                     if (os8) {
                                         const float t9 = s0[1].s.os9.tr;
                                         q.s.os9 = W.osA;
@@ -1187,6 +1217,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         LSim m3(W);
         Opt op3;
         op3.duck = F("duck", 1) != 0;
+        op3.nd = F("nodash", 0) != 0;
         std::vector<Act> as;
         int miss = 0, tot = 0;
         auto same = [](const S &a, const S &b) {
@@ -1394,6 +1425,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         rootState(q.s, W, get, d, L);
         oshRoot(q.s, W, L, LSim::pcY(n0.s));
         snowState(q.s, W, 1);
+        bcAt(q.s, bso);
         LSim(W).spRoot(q.s);
         return q;
     };
@@ -1970,7 +2002,10 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     int gl = (int)F("gl", lead), tgt = good ? good - 1 : N - gl, want = vert ? (sg < 0 ? 3 : 4) : (sg > 0 ? 1 : 2);
     Cfg c;
     c.nodash = F("nodash", 0) != 0;
+    c.op.nd = c.nodash;
     c.width = F("W", 250000);
+    c.w2 = F("W2", c.width);
+    c.tw = F("tw", 0);
     c.per = F("per", 2);
     c.T = tgt;
     c.lanes = F("lanes", 1);
@@ -2166,6 +2201,14 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         return 0x5b0000 + (s.bhk ? 1 + (uint64_t)(trc == 1 ? (uint16_t)s.bsT : std::max<int>(0, s.bsT)) : 0) +
                ((uint64_t)s.kyg << 20);
     };  // trc：0 不分；1 早晚都分；2 只把早开的分出来，晚开的和照底稿开的一起算
+    const float wrc = F("wrc", c.nodash ? 1 : 0);
+    auto wr9 = [=](const S &s) -> uint64_t {
+        return 0x770000 + (uint64_t)(int)(std::fabs(s.wr) / wrc) * 8 + fr(s.wrT);
+    };
+    const bool wbc = F("wbc", c.nodash ? 1 : 0) != 0;
+    auto wb9 = [=](const S &s) -> uint64_t {
+        return 0x880000 + (uint64_t)fr(s.wbT) * 2 + (s.wbDir > 0);
+    };  // 不按左右的抓跳以后 12 帧内往外按能变 130：还剩几帧、往哪边
     const bool os9 = W.osS, sb9 = W.snS;
     auto disc = [=, &wq](uint64_t h, const Node &n) {
         const S &s = n.s;
@@ -2186,6 +2229,12 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             h = exactOs(s, h, true);
         if (sb9)
             h = exactSn(s, h, true);
+        if (s.st == TFALL)
+            h = mix(h, 0x7f0000 + s.atN);
+        if (wrc > 0 && s.wrT > 0)
+            h = mix(h, wr9(s));
+        if (wbc && s.wbT > 0)
+            h = mix(h, wb9(s));
         if (s.hold)
             h = mix(h, (uint64_t)(s.gh + 77));
         h = mix(h, (uint64_t)s.st | (uint64_t)s.dashes << 4 | (uint64_t)s.duck << 8 | (uint64_t)fr(s.dcd) << 12 |
@@ -2341,6 +2390,12 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                     h9 = exactOs(s, h9, true);
                 if (sb9)
                     h9 = exactSn(s, h9, true);
+                if (s.st == TFALL)
+                    h9 = mix(h9, 0x7f0000 + s.atN);
+                if (wrc > 0 && s.wrT > 0)
+                    h9 = mix(h9, wr9(s));
+                if (wbc && s.wbT > 0)
+                    h9 = mix(h9, wb9(s));
                 if (s.hold)
                     h9 = mix(h9, (uint64_t)(s.gh + 77));
                 h9 = mix(h9, w1);
@@ -2673,6 +2728,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     int MM = (int)F("M", 60);
     float mo = F("mo", 2.5);
     auto off2 = [&](const S &s, const S &h) {
+        if ((h.st == TFALL || s.st == TFALL) && (s.st != h.st || s.atN != h.atN))
+            return 99.;
         if (h.hgt || s.hgt)
             return s.hgt && h.hgt ? .02 : 99.;
         if (h.st == BOOST || h.st == ATTRACT || h.st == DUM) {
@@ -2793,6 +2850,35 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             printf("%d %.4f %.4f %.3f %.3f st%d d%d duck%d og%d 出%d死%d\n", q.s.igt, q.s.x + q.s.rx, q.s.y + q.s.ry,
                    q.s.vx, q.s.vy, q.s.st, q.s.dashes, q.s.duck, q.s.og, q.s.exit, q.s.dead);
         return 0;
+    }
+    if (const float MC = F("mc", 0); MC > 0 && !trk && !W.osS && mode == 2 && c.both && !c.eq3) {
+        const float MV = F("mv", 40);
+        const int MN = std::max(1, (int)F("mcn", 2));
+        auto b2 = c.both;
+        c.both = [=](const Node &n, uint64_t *C, float *Z) {
+            b2(n, C, Z);
+            const S &s = n.s;
+            const int ob = (int)(mix(C[1], 91) % MN);
+            uint64_t q = mix(0x3c30 + ob, (uint64_t)(int64_t)std::floor((s.x + s.rx) / MC + j3));
+            q = mix(q, (uint64_t)(int64_t)std::floor((s.y + s.ry) / MC + j4));
+            q = mix(q, (uint64_t)(int64_t)std::floor(UX(s) / MV + j5));
+            q = mix(q, (uint64_t)(int64_t)std::floor(UY(s) / MV + j6));
+            q = mix(q, (uint64_t)s.st | (uint64_t)s.dashes << 5 | (uint64_t)s.hold << 8 | (uint64_t)(s.varT > 0) << 9 |
+                           (uint64_t)(s.dcd > 0) << 10 | (uint64_t)(s.wrT > 0) << 11);
+            C[2] = q;
+            C[3] = mix(C[1], q);
+            Z[2] = ob == 1 ? Z[0] : Z[1];
+        };
+        c.cell3 = [](const Node &) {
+            return (uint64_t)0;
+        };
+        c.score3 = [](const Node &) {
+            return 0.f;
+        };
+        c.cell4 = c.cell3;
+        c.share3 = F("mcs", .6);
+        c.share2 = (1 - c.share3) / 2;
+        c.eq3 = true;
     }
     auto trace = [&](int t, Beam &f) {
         if (t >= (int)tr.size())
@@ -3034,12 +3120,54 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                 r.push_back(z);
             }
         };
+        if (c.nodash &&
+            F("xcl", 1) !=
+                0) {  // 不许冲刺：早几帧、出房的整数位置、留速大小和剩几帧、中立抓跳余量、脸朝哪边，这些不一样就算两类；大类先轮，每类先拿带速度的
+            std::map<std::array<int, 5>, std::map<std::array<int, 4>, std::vector<std::pair<double, size_t>>>> K;
+            for (auto &z : o) {
+                const S &s = R.s(R.goals[z.second]);
+                if (N - s.igt < 0)
+                    continue;
+                const int pp = vert ? s.x : s.y;
+                const bool r = s.wrT > 0 && std::fabs(s.wr) > 1;
+                K[{-(N - s.igt), (int)std::floor(pp / 4.), r ? (int)std::floor(s.wr / 24) : 99, s.wbT > 0 ? s.wbDir : 0,
+                   s.face}][{pp, r ? (int)std::floor(s.wr / 4) : 99, r ? fr(s.wrT) : 0, s.wbT > 0 ? fr(s.wbT) : 0}]
+                    .push_back({-std::fabs(vert ? VX(s) : s.vx), z.second});
+            }
+            std::vector<std::vector<std::pair<double, size_t>>> Q;
+            for (auto &g : K) {
+                std::vector<std::vector<std::pair<double, size_t>>> L;
+                for (auto &f9 : g.second) {
+                    std::sort(f9.second.begin(), f9.second.end());
+                    L.push_back(f9.second);
+                }
+                std::stable_sort(L.begin(), L.end(), [](auto &x, auto &y) { return x[0].first < y[0].first; });
+                std::vector<std::pair<double, size_t>> q;
+                for (size_t k = 0; q.size() < 40; k++) {
+                    bool any = false;
+                    for (auto &l : L)
+                        if (k < l.size())
+                            q.push_back(l[k]), any = true;
+                    if (!any)
+                        break;
+                }
+                Q.push_back(q);
+            }
+            for (size_t k = 0; r.size() < n * 2 / 3; k++) {
+                bool any = false;
+                for (auto &q : Q)
+                    if (k < q.size() && r.size() < n * 2 / 3)
+                        put(q[k]), any = true;
+                if (!any)
+                    break;
+            }
+        }
         for (size_t i = 0; i < A.size() && i < n / 3; i++)
             put(A[i]);
         std::vector<std::pair<double, size_t>> v;
         for (auto &z : A) {
             auto &s = R.s(R.goals[z.second]);
-            v.push_back({-(N - s.igt) * 1000. - sg * (vert ? s.vy : s.vx), z.second});
+            v.push_back({-(N - s.igt) * 1000. - sg * (vert ? s.vy : c.nodash ? VX(s) : s.vx), z.second});
         }
         std::sort(v.begin(), v.end());
         for (size_t i = 0; i < v.size() && i < n / 6; i++)
@@ -3047,7 +3175,11 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         v.clear();
         for (auto &z : B) {
             auto &s = R.s(R.goals[z.second]);
-            v.push_back({-sg * (vert ? s.vy : s.vx) - .5 * sg * (vert ? s.y + s.ry : s.x + s.rx), z.second});
+            v.push_back({-sg * (vert       ? s.vy
+                                : c.nodash ? VX(s)
+                                           : s.vx) -
+                             .5 * sg * (vert ? s.y + s.ry : s.x + s.rx),
+                         z.second});
         }
         std::sort(v.begin(), v.end());
         for (size_t i = 0; i < v.size() && i < n / 6; i++)

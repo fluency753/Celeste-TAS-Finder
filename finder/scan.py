@@ -37,7 +37,7 @@ def scan_room(a):
                 ih = next(
                     (v[0] - F[0][0] for v in rh.get('events') or [] if v[1] == 'heart' and v[0] - F[0][0] > e + 10), ih
                 )  # 最后一间：碰到水晶之心就算到头，后面是过场
-            maxd = max([f[6] for f in F[e : ih + 1] if f[6] is not None] or [1])
+            maxd = max([f[6] for f in F[e : ih + 1] if f[6] is not None] + ([d0st(st)] if not e else []) or [1])
             nz = (
                 lambda i, st='Normal': 0 < i < len(Tm) - 1 and Tm[i] > Tm[i - 1] and Tm[i + 1] > Tm[i] and F[i][5] == st
             )

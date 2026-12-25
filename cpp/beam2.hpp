@@ -103,6 +103,7 @@ inline bool thNear(const S &s, int pad) {
            hit(s.x - 4 - pad, s.y - 11 - pad, 8 + 2 * pad, 11 + 2 * pad, s.tx - 8, s.ty - 16, 16, 22);
 }
 struct Opt {
+    bool nd = false;
     bool climb = true, up = false, duck = false, demo = true, neutralJ = true;
 };
 inline void genStar(const S &s, std::vector<Act> &o) {
@@ -337,6 +338,11 @@ inline void gen(const LSim &m, const Node &n, std::vector<Act> &o, const Opt &op
             o.push_back(mk(mx, 0, 0, gl[k]));
             if (ff)
                 o.push_back(mk(mx, 1, 0, gl[k]));
+            if (op.nd && !og && jp && s.vy > 120) {
+                o.push_back(mk(mx, 1, 2, gl[k]));
+                if (wall && !s.hold && gn == 1)
+                    o.push_back(mk(mx, 1, 2, 1));
+            }
             if (jc && !og)
                 o.push_back(mk(mx, 0, 1, gl[k]));
             if (jp)
@@ -494,7 +500,7 @@ inline void genMore(const LSim &m, const Node &n, std::vector<Act> &o, const Opt
         float cx = s.x + s.rx, cy = s.y + s.ry - 5.5f, R = 26 + (std::fabs(s.vx) + std::fabs(s.vy)) * DT;
         bool nb = false;
         for (size_t i = 0; i < W.bump.size() && !nb; i++) {
-            auto b = W.bAt((int)i, s.igt - s.t0 - W.bOff + W.trkOff);
+            auto b = m.bNow(s, (int)i);
             nb = std::fabs(b.first - cx) < R && std::fabs(b.second - cy) < R;
         }
         for (int i = 0; i < W.pfN && !nb; i++)
@@ -841,7 +847,7 @@ inline uint64_t exact(const Node &n, bool co = false) {
                 h = mix(h, (fb(std::max(0.f, s.brs[i])) << 32 | fb(std::max(0.f, s.bcu[i]))) + i);
     if (s.dbx || s.kvh)
         h = mix(h, (uint64_t)s.dbx << 8 | s.kvh);
-    if (s.st == ATTRACT || s.st == DUM)
+    if (s.st == ATTRACT || s.st == DUM || s.st == TFALL)
         h = mix(h, s.atN);
     if (ON(k, 2))
         for (int i = 0; i < 4; i++)
@@ -915,7 +921,10 @@ inline uint64_t exact(const Node &n, bool co = false) {
         h = exactOs(s, h, co);
     else if (S::SN9)
         h = exactSn(s, h, co);
-    else if (HAS(pf))
+    else if (S::BC) {
+        if (!co)
+            h = mix(h, fb(s.bc9.t));
+    } else if (HAS(pf))
         for (int i = 0; i < 8; i++)
             if (s.pf[i].ph)
                 h = mix(h, ((uint64_t)s.pf[i].ph << 56 ^ fb(s.pf[i].y) << 20 ^ fb(s.pf[i].x) ^
@@ -985,7 +994,8 @@ struct Cfg {
     std::function<void(const Node &, uint64_t *, float *)>
         both;  // 两套（三套）格子和分数一次算完，给了就不再逐个调上面那几个
     std::function<void(uint32_t, const Node &)>
-        see;  // 新一层每走出来一个就给一次（第几名、状态），比整层排完再从头看一遍省内存来回
+        see;             // 新一层每走出来一个就给一次（第几名、状态），比整层排完再从头看一遍省内存来回
+    int w2 = 0, tw = 0;  // tw > 0：第 tw 帧起每层只留 w2 个
     int width = 200000, per = 4, T = 100, lanes = 22, maxGoals = 2000000;
     Opt op;
     bool verbose = false;
@@ -1344,6 +1354,7 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
     Same9 sm;
     const bool mxOK = W.bump.empty() && !W.pfN && !W.hasPf && !W.skS && W.skT.empty();
     for (int t = 0; t < c.T && !F.empty(); t++) {
+        const int wd9 = c.tw > 0 && t >= c.tw ? c.w2 : c.width;
         LSim m(W);
         m.far = &far;
         const size_t P = F.size();
@@ -1514,14 +1525,14 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
         };  // 全留：按父亲名次排回来
         if (c.macro) {
             all();
-            if ((int)V > c.width / 4)
-                pickM(A, c.width);
-        } else if (two && (int)V > c.width) {
-            pick(A, (int)(c.width * (1 - c.share2 - (three ? c.share3 : 0))), 0);
+            if ((int)V > wd9 / 4)
+                pickM(A, wd9);
+        } else if (two && (int)V > wd9) {
+            pick(A, (int)(wd9 * (1 - c.share2 - (three ? c.share3 : 0))), 0);
             in.assign(ex.n, 0);
             for (uint32_t i : A)
                 in[i] = 1;
-            pick(B9, (int)(c.width * c.share2), 1);
+            pick(B9, (int)(wd9 * c.share2), 1);
             for (uint32_t i : B9)
                 if (!in[i]) {
                     in[i] = 1;
@@ -1529,15 +1540,15 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                 }
             if (three) {
                 if (c.eq3)
-                    pickQ(C9, (int)(c.width * c.share3));
+                    pickQ(C9, (int)(wd9 * c.share3));
                 else
-                    pick(C9, (int)(c.width * c.share3), 2);
+                    pick(C9, (int)(wd9 * c.share3), 2);
                 for (uint32_t i : C9)
                     if (!in[i])
                         A.push_back(i);
             }
-        } else if ((int)V > c.width)
-            pick(A, c.width, 0);
+        } else if ((int)V > wd9)
+            pick(A, wd9, 0);
         else
             all();
         // 选中的真正走出来：按上一帧的状态归堆，没有后代的格子先腾出来；摊开以后原来那格也腾出来，所以一块池子够用
