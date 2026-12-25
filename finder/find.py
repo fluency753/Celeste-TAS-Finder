@@ -460,7 +460,8 @@ def main():
         flush=True,
     )
     J = pick_rooms(ZZ.rooms, [nm(j) for j in range(len(mh) + 1)]) if ZZ.rooms else list(range(len(mh) + 1))
-    span = lambda j: (mh[j - 1][2] + 1 if j else 0, mh[j][0] if j < len(mh) else len(H))
+    last = lambda j: mh[j][0] if j < len(mh) else len(H)
+    span = lambda j: (mh[j - 1][2] + 1 if j else 0, last(j))
     J = [
         j
         for j in J
@@ -523,7 +524,9 @@ def main():
         max([j for j in range(len(mh) + 1) if (j == 0 or mh[j - 1][2] is not None) and span(j)[0] <= i] or [0])
     )
     # 261～400 帧的房间以前只搜前 260 帧、从来搜不到出房：写在任务名里，旧的记录就不认了
-    lg = lambda j, n=0: ['--long', '400'] if any(260 < ig(q) <= 400 for q in (j + n, j + 1) if q <= len(mh)) else []
+    # 最后那次换房人没真进去的（3A 就是），没有进房那一帧，量不了，跳过
+    entered = lambda q: q <= len(mh) and (q == 0 or mh[q - 1][2] is not None)
+    lg = lambda j, n=0: ['--long', '400'] if any(entered(q) and 260 < ig(q) <= 400 for q in (j + n, j + 1)) else []
     stages = []
     for k in ZZ.stages.split(','):
         if k == 'win':
@@ -722,7 +725,7 @@ def main():
         if a[0] == 'chain':
             j0, j1 = (int(x) for x in (a[1][1].split('-') + a[1][1].split('-'))[:2])
             f = int(a[1][a[1].index('--frm') + 1]) if '--frm' in a[1] else 0
-            x0, x1 = span(j0)[0], span(min(j1, len(mh)))[1]
+            x0, x1 = span(j0)[0], last(min(j1, len(mh)))
             x0 = max(x0, at9(Tm[min(span(j0)[1], len(Tm) - 1)] / T - f - 5)) if f else x0
         else:
             n9 = a[2][6]
