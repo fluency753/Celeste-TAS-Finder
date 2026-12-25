@@ -111,6 +111,7 @@ def one_exit(a):
                     cr=z.cr,
                 )
                 json.dump(J, open(f'{tmp}/j.json', 'w'))
+                rest()
                 r = subprocess.run([FP, f'{tmp}/j.json', f'{tmp}/o.jsonl'], capture_output=True, text=True, cwd=ROOT)
                 if r.returncode:
                     o['runs'].append(

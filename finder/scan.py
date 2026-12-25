@@ -245,6 +245,7 @@ def scan_room(a):
                 SR.close()
                 return j, out, 0
             json.dump(J, open(f'{tmp}/j.json', 'w'))
+            rest()
             r = subprocess.run([FP, f'{tmp}/j.json', f'{tmp}/o.jsonl'], capture_output=True, text=True, cwd=ROOT)
             Q = [json.loads(l) for l in r.stdout.splitlines() if l.startswith('{')]
             os.environ.get('TRACE') and print(r.stderr if os.environ.get('TRACEALL') else r.stderr[-9000:])
@@ -256,6 +257,7 @@ def scan_room(a):
                 ol = [l for l in ol if json.loads(l)['w'] not in mis]
                 for k9 in mis:
                     json.dump(dict(J, wins=[WN[k9]]), open(f'{tmp}/j1.json', 'w'))
+                    rest()
                     r1 = subprocess.run(
                         [FP, f'{tmp}/j1.json', f'{tmp}/o1.jsonl'], capture_output=True, text=True, cwd=ROOT
                     )

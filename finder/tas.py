@@ -25,7 +25,7 @@ import struct
 FORMATS = ('celeste_ai', 'celeste_tas')
 TAS_KEYS = frozenset('LRUDJKXCZVGHSQNO')
 # CelesteTAS bindings in this project's letters: J is jump+confirm, X dash+talk+cancel, C dash2+cancel,
-# N journal+talk, S pause, O confirm (Q quick restart is not simulated)
+# N journal+talk, S pause, O second confirm key, Q quick restart
 SIM_KEYS = {
     'L': 'L',
     'R': 'R',
@@ -40,7 +40,8 @@ SIM_KEYS = {
     'G': 'G',
     'H': 'G',
     'S': 'P',
-    'O': 'C',
+    'O': 'O',
+    'Q': 'Q',
     'N': 'N,T',
 }
 # the controller's preset simulate tool takes gameplay keys only: menu sides of the bindings are left out there

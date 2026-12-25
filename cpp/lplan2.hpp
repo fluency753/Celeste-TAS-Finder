@@ -194,6 +194,13 @@ inline void loadPlayer(lite::S &s, const JV &p) {
     if (lite::S::SK)
         if (auto q = p.get("Engine.TimeRate"))
             s.sk9.tr = (float)q->num();
+    if (lite::S::SN9)
+        s.sn9 = lite::SNB();
+    if (lite::S::OS) {
+        s.os9 = lite::OSB();
+        if (auto q = p.get("Engine.TimeRate"))
+            s.os9.tr = (float)q->num();
+    }
     if (s.datk == 0)
         s.datk = -1e-20f;
     if (auto q = p.get("gliderBoostTimer")) {

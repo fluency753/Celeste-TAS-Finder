@@ -1,5 +1,6 @@
 """底层：模拟器进程、按键展开、读人类路线、存检查点、换字段。路径都在 paths.py。"""
 
+import weakref, shutil
 import json, os, re, subprocess, tempfile, itertools, hashlib, atexit
 from paths import ROOT, SIM, MAPS, STARTS, DATA, WORK, FP, CHAPTERS
 
@@ -13,6 +14,7 @@ TOL = {'6A'}  # 这一章的人类路线里有保存退出，不能一死就停
 KEEP = int(os.environ.get('SIM_KEEP', 2))  # 用完的模拟器留几个接着用：新开一个要重新热身，很慢
 WHOLE = WORK + '/whole'  # 整份稿子放一遍的结果记在这里
 _idle = []  # 留着的模拟器
+_opn = weakref.WeakSet()  # 开着的模拟器，要省内存时关得掉
 _ck = set()  # 我们自己写出来的检查点
 _wk = {}
 
@@ -43,10 +45,37 @@ def _forget():  # 分出来的子进程：父进程留着的模拟器不归我�
             except Exception:
                 pass
     _idle.clear()
+    _opn.clear()
 
 
 os.register_at_fork(after_in_child=_forget)
 atexit.register(lambda: [_end(_idle.pop()) for _ in range(len(_idle))])
+
+
+def rest():
+    """关掉手里不忙的模拟器，下次 ask 自己重开。起点文件不会变；检查点的文件会被下一个盖掉：没变过的先另存一份，已经被盖掉的就不关"""
+    for s in list(_opn):
+        if s.p is None or s.busy:
+            continue
+        if s.st in _ck and not s.own:
+            try:
+                if s.sig != _sig(s.st):
+                    continue
+                t = f'{s.st}.{os.getpid()}.{id(s)}'
+                shutil.copyfile(s.st, t)
+                _ck.add(t)
+                s.st = s.own = t
+            except OSError:
+                continue
+        p, s.p = s.p, None
+        _end(p)
+    while _idle:
+        _end(_idle.pop())
+
+
+def _sig(p):
+    z = os.stat(p)
+    return z.st_size, z.st_mtime_ns
 
 
 def _whole(st, q):
@@ -55,7 +84,7 @@ def _whole(st, q):
     if (
         st in _ck
         or 'inputs' not in q
-        or set(q) - {'inputs', 'stop_on_death', 'stop_on_room', 'stop_on_cutscene', 'time'}
+        or set(q) - {'inputs', 'stop_on_death', 'stop_on_room', 'stop_on_cutscene', 'time', '_end'}
     ):
         return None
     if st not in _wk:
@@ -74,10 +103,15 @@ class Sim:
         self.st = st
         self.p = None
         self.busy = False
+        self.own = None
+        self.sig = None
+        _opn.add(self)
         if st in _ck:
             self._open()  # 检查点的文件会被下一个盖掉，马上读；起点文件不会变，用到再读
 
     def _open(self):
+        if self.st in _ck and not self.own:
+            self.sig = _sig(self.st)
         self.p = _idle.pop() if _idle else _spawn()
         self.busy = False
         try:
@@ -91,14 +125,24 @@ class Sim:
             self._ask({'state': self.st})  # 留着的坏了，或者起点读不进去：换个新的再读，免得拿上一个起点去回答
 
     def _ask(self, q):
+        B = q.get('batch')
+        L = B if B is not None else [q]
+        cl = lambda x: (
+            {k: v for k, v in x.items() if k != '_end' and not (k == 'rows' and '_end' in x)} if '_end' in x else x
+        )
+        q9 = dict(q, batch=[cl(x) for x in B]) if B is not None else cl(q)
         self.busy = True
-        self.p.stdin.write(json.dumps(q).encode() + b'\n')
+        self.p.stdin.write(json.dumps(q9).encode() + b'\n')
         self.p.stdin.flush()
         l = self.p.stdout.readline()
         if not l:
             raise RuntimeError('模拟器退出')
         self.busy = False
-        return json.loads(l)
+        r = json.loads(l)
+        if any('_end' in x for x in L):
+            R = r.get('results') if B is not None else [r]
+            [_cut(x, y) for x, y in zip(L, R or [])]
+        return r
 
     def ask(self, q):
         w = _whole(self.st, q)
@@ -123,6 +167,11 @@ class Sim:
 
     def close(self):
         p, self.p = self.p, None
+        if self.own:
+            try:
+                os.remove(self.own)  # 自己另存的那份检查点
+            except OSError:
+                pass
         if p is None:
             return
         if not self.busy and p.poll() is None and len(_idle) < KEEP:
@@ -178,10 +227,45 @@ def tasplan(tas, ch, line=None):
         return None
 
 
+# 新版模拟器会把剧情、暂停菜单接着演下去。这四段稿子后面还带着下一段的按键，照旧在进那段剧情的那一帧算完：(剧情名, 官方稿到那儿多少帧, 再往后算几帧)。多放 600 帧，慢一些的稿子也到得了。进镜子那两段旧版是按下跳过的那一帧停的，多算 1 帧才和旧版的计时一样
+ENDC = {
+    '5Aa': ('CS04_MirrorPortal', 3766, 1),
+    '5Ab': ('CS05_Reflection1', 2156, 0),
+    '5Ac': ('CS05_SaveTheo', 1863, 0),
+    '5Ba': ('CS04_MirrorPortal', 2983, 1),
+}
+
+
 def req(fr, ch, **k):
     q = dict(inputs=pack(fr), stop_on_death=ch not in TOL, stop_on_room=False, stop_on_cutscene=False, time=True)
     q.update(k)
+    if ch in ENDC and not q['stop_on_room']:
+        q['inputs'] = pack(fr[: ENDC[ch][1] + 600])
+        q['_end'] = [ENDC[ch][0], ENDC[ch][2]]
     return q
+
+
+def _cut(q, r):
+    """到指定的剧情为止：后面的帧、计时、事件都不要"""
+    nm, ex = q.get('_end') or (None, 0)
+    v = (
+        next((e for e in r.get('events') or [] if e[1] == 'cutscene' and str(e[2]).split(':')[-1] == nm), None)
+        if nm and r.get('frames')
+        else None
+    )
+    if v:
+        i = min(v[0] - r['frames'][0][0] + ex, len(r['frames']) - 1)
+        if 0 <= i < len(r['frames']):
+            r['frames'] = r['frames'][: i + 1]
+            r['times'] = (r.get('times') or [])[: i + 1]
+            r['events'] = [e for e in r['events'] if e[0] <= v[0] + ex]
+            r['stop'], r['detail'] = 'cutscene', nm
+            r['time'] = r['times'][-1] if r['times'] else r.get('time')
+    if q.get('rows') == 'last' and nm and r.get('frames'):
+        r['count'] = len(r['frames'])
+        r['frames'] = r['frames'][-1:]
+        r['times'] = (r.get('times') or [])[-1:]
+    return r
 
 
 def events(r):
@@ -226,6 +310,11 @@ def state_at(s, fr, i):
     if not r.get('player'):
         raise RuntimeError('那一帧没有人物')
     return r
+
+
+def first_room(st):
+    """起点快照在哪间房"""
+    return (json.load(open(st)).get('level') or {}).get('room') or '起点'
 
 
 def ckpt(st, fr, path):

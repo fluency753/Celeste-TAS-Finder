@@ -201,6 +201,7 @@ class Chain(Relay):
                 ]
                 open(f'{dj}/j.json', 'w').write(json.dumps(J).replace(s.tmp, dj))
                 return o
+            rest()
             r = subprocess.run([FP, f'{s.tmp}/j.json', f'{s.tmp}/o.jsonl'], capture_output=True, text=True, cwd=ROOT)
             if r.returncode:
                 lv['err'] = f'码{r.returncode} ' + (r.stderr or '')[-170:].strip()
@@ -526,7 +527,7 @@ def main():
     p.add_argument('--n', type=int, default=1500)
     p.add_argument('--sec', type=float, default=90)
     p.add_argument('--total', type=float, default=900)
-    p.add_argument('--long', type=int, default=260)
+    p.add_argument('--long', type=int, default=400)
     p.add_argument('--plan')
     p.add_argument('--tag')
     p.add_argument('--wave', type=int, default=0)
@@ -535,7 +536,7 @@ def main():
     p.add_argument('--x')
     p.add_argument(
         '--frm', type=int, default=0
-    )  # 起头那间从出房前这么多帧起搜（0：从进房起，太长的从出房前 long 帧起）
+    )  # 起头那间从出房前这么多帧起搜（0：从进房起，太长的从出房前 long 帧起）。--long：多长的房间还整间搜到出房
     z = p.parse_args()
     z.lead = 1
     z.keep = 500

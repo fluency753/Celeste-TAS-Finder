@@ -76,6 +76,7 @@ class Relay:
                 [f.write(json.dumps(dict(player=u['p'], lead=u['lead'])) + '\n') for u in roots]
             J['roots'] = f'{s.tmp}/r.jsonl'
         json.dump(J, open(f'{s.tmp}/j.json', 'w'))
+        rest()
         r = subprocess.run([FP, f'{s.tmp}/j.json', f'{s.tmp}/o.jsonl'], capture_output=True, text=True, cwd=ROOT)
         if r.returncode:
             return (

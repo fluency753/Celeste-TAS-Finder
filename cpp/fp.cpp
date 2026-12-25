@@ -1,8 +1,11 @@
+#include <queue>
+#include <random>
 // fp：从人类路线某一帧起，在轻量模型上做大束宽搜索，把“早 lead 帧出房”能到的进房状态尽量列全。
 // 模型在 lite2.hpp，束搜索在 beam2.hpp。
 // 用法：fp 任务.json 输出.jsonl。先让人类按键在模型里走一遍，和真模拟器的出房状态对不上就退出（码 3），不搜。
 #include "beam2.hpp"
 #include "held.hpp"
+#include "snow.hpp"
 #include "seek.hpp"
 #include <cstdio>
 #include <map>
@@ -455,6 +458,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         }
     }
     lite::setCP(W);
+    int kyR = 1 << 30;
     W.trK = 0;
     if (auto q = get("trg")) {
         W.trK = (int)q->a[0].n;
@@ -466,6 +470,32 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             for (auto &z : q->a[4].a)
                 W.trS.push_back((int)z.n);
         W.bhit.push_back({W.trR, W.trR, 0.f});
+        W.trKey = false;
+        W.trB = -1;
+        if (W.trK == 1 && q->a.size() > 5) {
+            auto &z = q->a[5].a;
+            W.trKey = true;
+            W.trQx = (float)z[0].n;
+            W.trQy = (float)z[1].n;
+            kyR = (int)z[2].n;
+        }  // 钥匙就在这一间：在哪、底稿第几行碰到
+        if (W.trK == 3) {
+            W.trD = (int)q->a[5].a[0].n;
+            const int r = W.trR - 1;
+            if (r >= 0 && W.trR < (int)W.tsT.size())
+                for (size_t i = 0; i < W.tsK(); i++)
+                    if (W.tsT[r][i].on && W.tsT[r][i].x == (int)W.trX && W.tsT[r][i].y == (int)W.trY &&
+                        W.tsb[i].w == 32)
+                        W.trB = (int)i;
+            if (W.trB >= 0 && W.dsw.empty())
+                for (auto &v : W.tsT)
+                    v[W.trB].on = false;
+            else {
+                W.trK = 0;
+                W.bhit.pop_back();
+                fprintf(stderr, "杂物开关没对上是哪一块，照底稿的时间走\n");
+            }
+        }
     }
     if (auto q = get("smoff"))
         for (auto &z : q->a) {
@@ -642,6 +672,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             m.step(q.s, in);
             if (sc9 && W.skS && q.s.igt != g0 && !skCheck(q.s, W) && ++sn9 > 6)
                 sc9 = false;
+            if (sc9 && W.osS && q.s.igt != g0 && q.s.freeze == 0 && !osCheck(q.s, W) && ++sn9 > 6)
+                sc9 = false;
             q.pj = in.jc;
             pm = kmask(k[i]);
             if (q.s.igt == g0) {
@@ -678,6 +710,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     std::vector<int> hots = W.core ? std::vector<int>{1, 0} : std::vector<int>{1};
     // 起点状态有三样要靠人类路线对出来：从进房推还是直接装；冷热；横风在窗口起点时涨到多少、比人物先动还是后动
     seekWorld(W, get);
+    oshWorld(W, get);
+    snowWorld(W, get);
     const int ho = heldWorld(W, get);
     auto bs9 = [&](S &q, int lt, bool w9, const JV &pl) {
         q.rfk = F(w9 ? "rfa" : "rfe", 0) != 0;
@@ -685,6 +719,18 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         for (auto &h : W.bhit)
             if (h.t <= lt)
                 q.bhk++;
+        if (W.trK == 1 && W.trKey)
+            q.kyg = lt >= kyR;
+        if (W.trK == 3 && q.st == DUM && lt >= W.trR && lt < W.trR + W.trD) {
+            q.lk = 9;
+            q.atN = (uint8_t)(lt - W.trR);
+        }
+        if (W.trK == 3 && !W.tsT.empty()) {
+            q.dsm = (uint16_t)std::max(0, W.tsT[std::min<size_t>(lt, W.tsT.size() - 1)][W.trB].y - (int)W.trY);
+            q.dso = (float)q.dsm;
+            q.dsv = 0;
+            q.dsi = q.dsm == 0 || q.dsm == 10 ? -1 : 0;
+        }
         if (q.st == ATTRACT) {
             q.atP = 3;
             if (q.bhk)
@@ -803,6 +849,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             }
             heldState(s0[w].s, W, get, w || a == e);
             seekState(s0[w].s, W, get, w || a == e);
+            oshState(s0[w].s, W, w || a == e);
+            snowState(s0[w].s, W, w || a == e);
             if (w)
                 if (auto z = get("lax")) {
                     s0[w].s.laOn = true;
@@ -896,6 +944,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                                     int n9 = W.spx.n;
                                     W.spx.n = 0;
                                     W.spx.mute = n9 > 0;
+                                    const bool os8 = W.osS, sn8 = W.snS;
+                                    W.osS = W.snS = false;
                                     {
                                         LSim m(W);
                                         unsigned pm = e ? kmask(k[e - 1]) : 0;
@@ -942,6 +992,15 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                                     W.spx.n = n9;
                                     W.spx.mute = false;
                                     W.pz.swap(pz9);
+                                    W.osS = os8;
+                                    W.snS = sn8;
+                                    if (sn8)
+                                        q.s.sn9 = W.snA;
+                                    if (os8) {
+                                        const float t9 = s0[1].s.os9.tr;
+                                        q.s.os9 = W.osA;
+                                        q.s.os9.tr = t9;
+                                    }
                                     if (W.gtOn && W.skS) {
                                         gateRows(q.s, W, get, 1);
                                         q.s.sk9 = s0[1].s.sk9;
@@ -1002,17 +1061,37 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         }
     };
     calib();
+    if (H.ok && W.trK && W.trK != 2 && H.n.back().s.bsT != 0) {
+        H.ok = false;
+        for (H.bad = 0; H.bad < (int)H.n.size() - 1 && !H.n[H.bad].s.bhk; H.bad++) {
+        }
+    }  // 位置都对，触发却早了或晚了：也算对不上
     if (!H.ok && W.trK) {
         fprintf(stderr, "走近才开的门：触发对不上（第 %d 帧），照人类的时间开\n", H.bad);
         Hum h1 = H;
         Node n1 = n0;
         auto x1 = bestX;
         const int k1 = W.trK;
+        auto sw9 = [&](bool on) {
+            if (k1 == 3)
+                for (auto &v : W.tsT)
+                    v[W.trB].on = on;
+        };
         W.trK = 0;
+        sw9(true);
+        for (auto &q : s0)
+            if (k1 == 3) {
+                q.s.lk = 0;
+                q.s.atN = 0;
+                q.s.dsm = 0;
+                q.s.dso = q.s.dsv = 0;
+                q.s.dsi = -1;
+            }
         H = Hum();
         calib();
         if (!H.ok && H.bad <= h1.bad) {
             W.trK = k1;
+            sw9(false);
             H = h1;
             n0 = n1;
             bestX = x1;
@@ -1035,6 +1114,51 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         } else
             how += " 追踪怪照人类";
         fprintf(stderr, "追踪怪自己算对不上：第 %d 帧（照人类那一遍：%d）\n", h1.bad, H.ok ? N : H.bad);
+    }
+    if (W.snS) {
+        int b9 = -1;
+        for (size_t t = 0; t < H.n.size() && b9 < 0; t++)
+            if (!snCheck(H.n[t].s, W))
+                b9 = (int)t;
+        if (!H.ok || b9 >= 0) {
+            Hum h1 = H;
+            Node n1 = n0;
+            auto x1 = bestX;
+            std::string w1 = how;
+            W.snS = S::SN9 = false;
+            lite::setCP(W);
+            H = Hum();
+            calib();
+            if (!H.ok && !h1.ok && H.bad <= h1.bad && b9 < 0) {
+                W.snS = S::SN9 = true;
+                lite::setCP(W);
+                H = h1;
+                n0 = n1;
+                bestX = x1;
+                how = w1;
+            } else
+                how += " 雪球照人类";
+            fprintf(stderr, "雪球自己算对不上：第 %d 帧，雪球第 %d 帧（照人类那一遍：%d）\n", h1.ok ? N : h1.bad, b9,
+                    H.ok ? N : H.bad);
+        }
+    }
+    if (!H.ok && W.osS) {
+        Hum h1 = H;
+        Node n1 = n0;
+        auto x1 = bestX;
+        std::string w1 = how;
+        W.osS = S::OS = false;
+        H = Hum();
+        calib();
+        if (!H.ok && H.bad <= h1.bad) {
+            W.osS = S::OS = true;
+            H = h1;
+            n0 = n1;
+            bestX = x1;
+            how = w1;
+        } else
+            how += " 大堂经理照人类";
+        fprintf(stderr, "大堂经理自己算对不上：第 %d 帧（照人类那一遍：%d）\n", h1.bad, H.ok ? N : H.bad);
     }
     if (!H.ok && W.pfN && H.n.size())
         for (int it = 0; it < 24 && !H.ok; it++) {
@@ -1268,6 +1392,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         q.s.igt = q.s.t0 = -L;
         q.pj = n0.pj;
         rootState(q.s, W, get, d, L);
+        oshRoot(q.s, W, L, LSim::pcY(n0.s));
+        snowState(q.s, W, 1);
         LSim(W).spRoot(q.s);
         return q;
     };
@@ -1426,8 +1552,11 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         hp[i].by = B0 + Bk * my;
     }
     auto at = [=](const S &s) {
-        return (size_t)std::min<int>(std::max(0, s.igt + lead), (int)hp.size() - 1);
+        return (size_t)std::min<int>(std::max(0, s.igt + lead + s.hl), (int)hp.size() - 1);
     };
+    const bool trk = F("trk", 0) != 0;
+    const int TL = std::min(100, (int)F("trkl", 60)), TB = std::min(100, (int)F("trkb", 20));
+    const float TK = F("trkk", 4), TQ = F("trkq", .25), TC = F("trkc", 80);
     // 节拍块的钟和人类那一刻差几帧（多冲一次就多走 3 帧）：分格子用；合并时差得多的往后排，lc9 之后人不再走近节拍块，就不管了
     const int cy9 = W.casN ? 80 * W.casM : 0;
     auto ck9 = [](const S &s) {
@@ -1458,6 +1587,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                heldMiss(s, h);
     };
     LSim m0(W);
+    const float wk9 = F("wkm", F("wks", 0)) * (F("wk", F("strat", 0) > 0 && F("trk", 0) == 0 ? 1 : 0) > 0 ? 1 : 0);
+    std::function<float(const S &, const S &)> wt9;
     // 机关的倒计时：位置、走到哪一步都一样，还差几帧才动（才好）也要比，不然人类晚几帧的那一刻看着一模一样，照抄后文却踩空。只比人类后面还会靠近的（ln：最后一次离它 12 像素以内是第几行）
     auto ln = [&](size_t n, auto box) {
         std::vector<int> o(n, -1);
@@ -1552,7 +1683,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     auto wdiff = [&](const S &s, const S &h) -> double {
         if (wmiss(s, h) || s.bhk != h.bhk)
             return 99.;
-        double d = heldDiff(W, s, h) + seekDiff(W, s, h) + clk(s, h);
+        double d = heldDiff(W, s, h) + seekDiff(W, s, h) + oshDiff(W, s, h) + snowDiff(W, s, h) + clk(s, h) +
+                   (wk9 > 0 ? wk9 * wt9(s, h) : 0.);
         if (W.trK && s.bhk && s.tsi < h.tsi)
             d += std::min(3., .5 * (h.tsi - s.tsi));
         for (size_t i = 0; i < W.kev.size() && i < 4; i++)
@@ -1655,12 +1787,145 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     auto UY = [](const S &s) {
         return s.st == PICKUP ? std::min(s.osy, 0.f) : s.vy;
     };
+    // 会动的机关比人类那一刻晚了几帧（wk>0 才用）：人到了、机关还没到，照抄后文是过不去的。算进分数、格子和合并的差别
+    bool wkR = W.hasSG || !W.kev.empty() || !W.mbs.empty() || !W.zips.empty() || !W.flb.empty() || !W.sbs.empty() ||
+               !W.bbs.empty() || !W.gates.empty();
+    const float wk = wkR ? F("wk", F("strat", 0) > 0 && F("trk", 0) == 0 ? 1 : 0) : 0, wka = F("wka", 4),
+                wks = F("wks", 0);
+    auto wt1 = [&](const S &s, const S &h) -> float {
+        float d = 0;
+        auto T6 = [](float a, float b) {
+            return std::fabs(std::max(0.f, a) - std::max(0.f, b)) * 60;
+        };
+        auto add = [&](float v) {
+            d += std::min(4.f, v);
+        };
+        for (size_t i = 0; i < W.kev.size() && i < 4; i++) {
+            auto &a = s.k[i], &b = h.k[i];
+            if (a.ph != b.ph)
+                add(2 + .2f * (std::abs(a.x - b.x) + std::abs(a.y - b.y)));
+            else if (a.ph)
+                add(T6(a.t, b.t) + std::fabs(a.sp - b.sp) * .12f + (std::abs(a.x - b.x) + std::abs(a.y - b.y)) * .4f);
+            else
+                add((std::abs(a.x - b.x) + std::abs(a.y - b.y)) * .4f);
+        }
+        for (size_t i = 0; i < W.mbs.size() && i < 5; i++) {
+            auto &a = s.mb[i], &b = h.mb[i];
+            if (a.ph != b.ph)
+                add(2);
+            else if (a.ph)
+                add(T6(a.t, b.t) + (std::abs(a.x - b.x) + std::abs(a.y - b.y)) * .9f);
+        }
+        for (size_t i = 0; i < W.zips.size() && i < 7; i++) {
+            auto &a = s.z[i], &b = h.z[i];
+            if (a.ph != b.ph)
+                add(2);
+            else if (a.ph)
+                add(T6(a.t, b.t) + (std::abs(a.x - b.x) + std::abs(a.y - b.y)) * .25f);
+        }
+        for (size_t i = 0; i < W.flb.size() && i < 20; i++) {
+            auto &a = s.F(i), &b = h.F(i);
+            if (a.ph != b.ph)
+                add(1.5f);
+            else if (a.ph)
+                add(T6(a.t, b.t) + std::abs(a.y - b.y) * .4f);
+        }
+        for (size_t i = 0; i < W.sbs.size() && i < 9; i++) {
+            auto &a = s.sb[i], &b = h.sb[i];
+            add(std::fabs(a.lerp - b.lerp) * 12 + (a.t != b.t) * 1.f);
+        }
+        for (size_t i = 0; i < W.bbs.size() && i < 6; i++) {
+            auto &a = s.bb[i], &b = h.bb[i];
+            if (a.st != b.st)
+                add(1);
+            else
+                add((std::abs(a.x - b.x) + std::abs(a.y - b.y)) * .3f);
+        }
+        if (W.skS)
+            for (int i = 0; i < W.skN; i++) {
+                auto &a = s.sk9.k[i], &b = h.sk9.k[i];
+                if ((a.fl | b.fl) & LSim::SKD)
+                    continue;
+                const float q = std::fabs(a.x + a.rx - b.x - b.rx) + std::fabs(a.y + a.ry - b.y - b.ry);
+                add(a.st != b.st ? 1.5f + q * .05f : q * .15f);
+            }
+        for (size_t i = 0; i < W.gates.size() && i < 10; i++) {
+            if (W.gates[i].type == 1)
+                continue;
+            auto &a = s.g[i], &b = h.g[i];
+            if (a.open != b.open || a.ph != b.ph)
+                add(2);
+            else
+                add(T6(a.t, b.t) + std::fabs(a.h - b.h) * .25f);
+        }
+        return d;
+    };
+    // 碰齐开关以后门走了几帧（切换门；神庙里等开关的门）：比底稿晚几帧，早的不算
+    auto gck = [](const S &s) -> float {
+        const float T = std::max(0.f, s.sgT) * 60;
+        return s.sgP == 0   ? 0.f
+               : s.sgP == 1 ? 7 - T
+               : s.sgP == 2 ? 7 + s.sgR * 30
+               : s.sgP == 3 ? 44 - T
+               : s.sgP == 4 ? 165 - T
+                            : 166.f;
+    };
+    auto tck = [&](const S &s) -> float {
+        float m = 0;
+        for (size_t i = 0; i < W.gates.size() && i < 10; i++)
+            if (W.gates[i].type == 1) {
+                auto &g = s.g[i];
+                const float T = std::max(0.f, g.t) * 60;
+                m += g.open ? 43 : g.ph == 2 ? 43 - T : g.ph == 1 ? 31 - T : 0;
+            }
+        return m;
+    };
+    bool tg9 = false;
+    for (size_t i = 0; i < W.gates.size() && i < 10; i++)
+        tg9 |= W.gates[i].type == 1;
+    std::vector<float> gcH;
+    if (wk > 0 && (W.hasSG || tg9))
+        for (auto &z : H.n)
+            gcH.push_back((W.hasSG ? gck(z.s) : 0.f) + (tg9 ? tck(z.s) : 0.f));
+    auto glate = [&](const S &s) -> float {
+        return gcH[std::min<size_t>(std::max(0, s.igt + lead), gcH.size() - 1)] - (W.hasSG ? gck(s) : 0.f) -
+               (tg9 ? tck(s) : 0.f);
+    };
+    wt9 = [&, gck, tck](const S &s, const S &h) -> float {
+        return wt1(s, h) + (W.hasSG ? std::min(4.f, std::fabs(gck(s) - gck(h))) : 0.f) +
+               (tg9 ? std::min(4.f, std::fabs(tck(s) - tck(h))) : 0.f);
+    };
+    auto wtim = [&](const S &s) -> float {
+        float m = 9;
+        for (int L = 0; L < 3; L++)
+            m = std::min(m,
+                         wt1(s, H.n[std::min<int>(std::max(0, s.igt + lead + L), (int)H.n.size() - 1)].s) + L * .01f);
+        if (!gcH.empty()) {
+            const float g = glate(s);
+            if (g > .5f)
+                m += std::min(4.f, g);
+        }
+        return m;
+    };
+    auto wqv = [&](const S &s, float w) -> uint64_t {
+        uint64_t q = 1 + std::min(4, (int)(w + .5f));
+        if (!gcH.empty()) {
+            const float g = glate(s);
+            if (g < -.5f)
+                q += 8 * std::min(3, (int)(.5f - g));
+        }
+        return q;
+    };
+    auto wq = [&](const S &s) -> uint64_t {
+        return wqv(s, wtim(s));
+    };
     auto off = [&, hp](const S &s) {
         const HP &h = hp[at(s)];
-        return std::fabs(s.x + s.rx - h.x) / h.sx + std::fabs(s.y + s.ry - h.y) / h.sy +
-               wv * (std::fabs(VX(s) - h.vx) / 10.83f + std::fabs(VY(s) - h.vy) / 15.f) +
-               (s.dashes != h.d ? 2.f : 0.f) + (s.st != h.st ? 1.f : 0.f) + 3.f * wmiss(s, H.n[at(s)].s) +
-               pen9(s, at(s));
+        const float o9 = std::fabs(s.x + s.rx - h.x) / h.sx + std::fabs(s.y + s.ry - h.y) / h.sy +
+                         wv * (std::fabs(VX(s) - h.vx) / 10.83f + std::fabs(VY(s) - h.vy) / 15.f) +
+                         (s.dashes != h.d ? 2.f : 0.f) + (s.st != h.st ? 1.f : 0.f) + 3.f * wmiss(s, H.n[at(s)].s) +
+                         pen9(s, at(s));
+        return wk > 0 ? o9 + wks * wk * wtim(s) : trk ? o9 + TQ * std::max(0, -(int)s.hl) : o9;
     };
     std::vector<int> ok[4];
     double sc[4];
@@ -1704,6 +1969,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     };
     int gl = (int)F("gl", lead), tgt = good ? good - 1 : N - gl, want = vert ? (sg < 0 ? 3 : 4) : (sg > 0 ? 1 : 2);
     Cfg c;
+    c.nodash = F("nodash", 0) != 0;
     c.width = F("W", 250000);
     c.per = F("per", 2);
     c.T = tgt;
@@ -1726,6 +1992,146 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         }
         tg.push_back({dx / l, dy / l});
     }
+    // 对着底稿第几帧由每个状态自己定（trk=1）。一步能跨多远按路程算，不按帧数：底稿站着不动、抓东西的那些帧路程是 0，可以一步跨过去
+    std::vector<float> ar9(hp.size(), 0.f), cu9(hp.size(), 0.f);
+    if (trk) {
+        for (size_t i = 1; i < hp.size(); i++) {
+            const float dx = hp[i].x - hp[i - 1].x, dy = hp[i].y - hp[i - 1].y, d = std::sqrt(dx * dx + dy * dy);
+            ar9[i] = ar9[i - 1] + d;
+            cu9[i] = cu9[i - 1] + std::max(TK, d);
+        }  // ar9 走过的路程；cu9 打分用：站着不动的帧也算 TK 像素，跨过去就占便宜
+        c.adv = [&, hp, TL, TB](Node &n) {
+            S &s = n.s;
+            if (s.dead || s.exit)
+                return;
+            const int hi = (int)hp.size() - 1, b = s.igt + lead, jp = std::min(hi, std::max(0, b - 1 + (int)s.hl)),
+                      h0 = std::min(hi, std::max(0, b - TB)), h1 = std::max(h0, std::min(hi, b + TL));
+            const float X = s.x + s.rx, Y = s.y + s.ry, vx = VX(s), vy = VY(s),
+                        rc = 8 + (std::fabs(vx) + std::fabs(vy)) / 40;
+            float bd = 1e9f;
+            int bj = std::min(h1, std::max(h0, jp + 1));
+            auto one = [&](int j) {
+                const HP &h = hp[j];
+                const S &hs = H.n[std::min<size_t>(j, H.n.size() - 1)].s;
+                const float dx = X - h.x, dy = Y - h.y,
+                            d = std::sqrt(dx * dx + dy * dy) +
+                                .3f * (std::fabs(vx - h.vx) / 10.83f + std::fabs(vy - h.vy) / 15.f) +
+                                (s.st != h.st) * 2.f + (s.dashes != h.d) * 1.f + (s.hold != hs.hold) * 2.f +
+                                .01f * std::abs(j - jp - 1);
+                if (d < bd)
+                    bd = d, bj = j;
+            };
+            for (int j = std::max(h0, jp); j <= h1 && (j <= jp + 1 || ar9[j] - ar9[jp] <= rc); j++)
+                one(j);
+            for (int j = std::min(jp - 1, h1); j >= h0 && ar9[jp] - ar9[j] <= rc; j--)
+                one(j);
+            s.hl = (int8_t)std::min(120, std::max(-120, bj - b));
+        };
+    }
+    // 路线每一刻一小张图（25×25 格，每格 8 像素）：绕开墙，到路线上再走 TC 像素的地方还有多远；往上走慢，1 像素算 UW 像素。被墙挡着、要往上爬的，看着近其实远
+    constexpr int GN = 25, GH = 12;
+    struct GEO {
+        int gx, gy;
+        float z0;
+        float d[GN * GN];
+    };
+    std::vector<GEO> geo;
+    auto gd9 = [](const GEO &q, float X, float Y) {
+        const float fx = (X - q.gx) / 8 - .5f, fy = (Y - q.gy) / 8 - .5f;
+        const int x = (int)std::floor(fx), y = (int)std::floor(fy);
+        const float a9 = fx - x, b9 = fy - y;
+        float v = 0, w = 0;
+        for (int i = 0; i < 4; i++) {
+            const int u = x + (i & 1), r = y + (i >> 1);
+            if (u < 0 || r < 0 || u >= GN || r >= GN)
+                continue;
+            const float d = q.d[r * GN + u];
+            if (d > 1e8f)
+                continue;
+            const float p = (i & 1 ? a9 : 1 - a9) * (i >> 1 ? b9 : 1 - b9) + 1e-4f;
+            v += p * d;
+            w += p;
+        }
+        return w > 0 ? v / w : 300.f;
+    };
+    const float UW = F("trku", 2);
+    if (trk && TC > 0) {
+        geo.resize(hp.size());
+        for (size_t j = 0; j < hp.size(); j++) {
+            GEO &q = geo[j];
+            size_t k = j;
+            while (k + 1 < hp.size() && ar9[k] - ar9[j] < TC)
+                k++;
+            q.gx = W.gx0 + 8 * ((int)std::floor((hp[j].x - W.gx0) / 8) - GH);
+            q.gy = W.gy0 + 8 * ((int)std::floor((hp[j].y - 5 - W.gy0) / 8) - GH);
+            uint8_t bl[GN * GN];
+            for (int i = 0; i < GN * GN; i++) {
+                const float cx = q.gx + 8 * (i % GN) + 4, cy = q.gy + 8 * (i / GN) + 4;
+                const int gx = (int)std::floor((cx - W.gx0) / 8), gy = (int)std::floor((cy - W.gy0) / 8);
+                bl[i] = gx >= 0 && gy >= 0 && gx < W.gw && gy < W.gh && W.g[gy * W.gw + gx];
+                if (!bl[i])
+                    for (auto &r : W.solids)
+                        if (cx > r.x && cx < r.x + r.w && cy > r.y && cy < r.y + r.h) {
+                            bl[i] = 1;
+                            break;
+                        }
+                q.d[i] = 1e9f;
+            }
+            for (size_t i = j > 12 ? j - 12 : 0; i <= k; i++) {
+                const int u = (int)std::floor((hp[i].x - q.gx) / 8), r = (int)std::floor((hp[i].y - 5 - q.gy) / 8);
+                if (u >= 0 && r >= 0 && u < GN && r < GN)
+                    bl[r * GN + u] = 0;
+            }  // 底稿自己走过的一定走得通
+            typedef std::pair<float, int> PI;
+            std::priority_queue<PI, std::vector<PI>, std::greater<PI>> pq;
+            for (int i = 0; i < GN * GN; i++)
+                if (!bl[i]) {
+                    const float dx = q.gx + 8 * (i % GN) + 4 - hp[k].x, dy = q.gy + 8 * (i / GN) + 4 - (hp[k].y - 5),
+                                d = std::sqrt(dx * dx + dy * dy);
+                    if (d < 9)
+                        q.d[i] = d, pq.push({d, i});
+                }
+            while (!pq.empty()) {
+                auto [d, i] = pq.top();
+                pq.pop();
+                if (d > q.d[i])
+                    continue;
+                for (int y = -1; y <= 1; y++)
+                    for (int x = -1; x <= 1; x++) {
+                        const int u = i % GN + x, r = i / GN + y;
+                        if ((!x && !y) || u < 0 || r < 0 || u >= GN || r >= GN || bl[r * GN + u] ||
+                            (x && y && (bl[i / GN * GN + u] || bl[r * GN + i % GN])))
+                            continue;
+                        const float n9 = d + (y > 0 ? std::max(8 * UW, x ? 11.314f : 8.f) : x && y ? 11.314f : 8.f);
+                        if (n9 < q.d[r * GN + u])
+                            q.d[r * GN + u] = n9, pq.push({n9, r * GN + u});
+                    }
+            }  // 倒着铺：从 (u, r) 走到 i，y > 0 就是往上
+            q.z0 = gd9(q, hp[j].x, hp[j].y - 5);
+        }
+    }
+    auto pk9 = [](const S &s) {
+        return s.st == PICKUP ? std::max(0.f, s.pkT) * 60 : 0.f;
+    };
+    auto far9 = [](const S &s) {
+        return std::fabs((float)(s.tx - s.x)) + .5f * std::fabs((float)(s.ty - s.y));
+    };
+    auto thp = [&](const S &s, size_t j) {
+        if (!s.th || s.hold)
+            return 0.f;
+        const S &hs = H.n[std::min<size_t>(j, H.n.size() - 1)].s;
+        return !hs.th ? 0.f : std::max(0.f, far9(s) - (hs.hold ? 0.f : far9(hs)) - 40);
+    };  // 西奥扔下没带上的：人跑得再前也得回来拿
+    auto ahd = [&](const S &s, size_t j, int wm) {
+        const float z = cu9[j] - cu9[std::min<size_t>(std::max(0, s.igt + lead), hp.size() - 1)] -
+                        TK * (pk9(s) - pk9(H.n[std::min<size_t>(j, H.n.size() - 1)].s));
+        const HP &h = hp[j];
+        const TG &g = tg[j];
+        return (wm > 0 ? std::min(0.f, z) : z) - thp(s, j) +
+               (geo.empty() ? 0.f
+                            : geo[j].z0 - gd9(geo[j], s.x + s.rx, s.y + s.ry - 5) -
+                                  ((s.x + s.rx - h.x) * g.ux + (s.y + s.ry - h.y) * g.uy));
+    };  // 比固定的那一刻多走了多远（落后是负的）；正抓着东西的，还要站几帧先算进去；底稿到这儿该做的还没做，领先就不算数；位置比的是绕开墙到路线前面 TC 像素处还有多远，不是直线投影
     int mode = (int)F("mode", 0);
     float al = F("al", .15), dbon = F("dbon", 10), cr = F("cr", .125);
     float wpen = F("wpen", 12);
@@ -1733,9 +2139,10 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         size_t j = at(s);
         const HP &h = hp[j];
         const TG &g = tg[j];
-        return (s.x + s.rx - h.x) * g.ux + (s.y + s.ry - h.y) * g.uy +
-               al * ((VX(s) - h.vx) * g.ux + (VY(s) - h.vy) * g.uy) + dbon * (s.dashes - h.d) -
-               wpen * wmiss(s, H.n[j].s) - 3 * pen9(s, j);
+        const float a9 = (s.x + s.rx - h.x) * g.ux + (s.y + s.ry - h.y) * g.uy +
+                         al * ((VX(s) - h.vx) * g.ux + (VY(s) - h.vy) * g.uy) + dbon * (s.dashes - h.d) -
+                         wpen * wmiss(s, H.n[j].s) - 3 * pen9(s, j);
+        return wk > 0 ? a9 - wks * wka * wtim(s) : trk ? a9 + ahd(s, j, wmiss(s, H.n[j].s)) : a9;
     };
     auto cross = [=](const S &s) {
         size_t j = at(s);
@@ -1753,15 +2160,32 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                (uint64_t)(uint8_t)(s.bop + 1) << 40 | (uint64_t)s.dbx << 44 | (uint64_t)s.hot << 60 |
                (uint64_t)(s.swOn ^ s.dsp << 3) << 20 | (uint64_t)(s.st == CLIMB ? fr(s.cnm) : 0) << 52;
     };
-    auto disc = [=](uint64_t h, const Node &n) {
+    const int trc = (int)F("trc", 2);
+    const bool tr9 = W.trK != 0 && trc > 0;
+    auto tq9 = [trc](const S &s) -> uint64_t {
+        return 0x5b0000 + (s.bhk ? 1 + (uint64_t)(trc == 1 ? (uint16_t)s.bsT : std::max<int>(0, s.bsT)) : 0) +
+               ((uint64_t)s.kyg << 20);
+    };  // trc：0 不分；1 早晚都分；2 只把早开的分出来，晚开的和照底稿开的一起算
+    const bool os9 = W.osS, sb9 = W.snS;
+    auto disc = [=, &wq](uint64_t h, const Node &n) {
         const S &s = n.s;
+        if (wk > 0)
+            h = mix(h, 0x3a00 + wq(s));
         if (any9)
             if (uint64_t z9 = buk9(s, at(s)))
                 h = mix(h, 1000 + z9);
         if (cy9)
             h = mix(h, 3000 + cd9(s, s.igt));
+        if (trk && s.hl)
+            h = mix(h, 7000 + (std::abs(s.hl) < 8 ? s.hl : s.hl / 2 * 2));
         if (s.sqf)
             h = mix(h, 177 + s.sqf);
+        if (tr9)
+            h = mix(h, tq9(s));
+        if (os9)
+            h = exactOs(s, h, true);
+        if (sb9)
+            h = exactSn(s, h, true);
         if (s.hold)
             h = mix(h, (uint64_t)(s.gh + 77));
         h = mix(h, (uint64_t)s.st | (uint64_t)s.dashes << 4 | (uint64_t)s.duck << 8 | (uint64_t)fr(s.dcd) << 12 |
@@ -1786,13 +2210,26 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     };
     float fine = F("fine", 1);
     float strat = F("strat", 0);
-    auto cB = [&, cx, cy, cvx, cvy, fine, strat](const Node &n) {
+    const int nb = (int)trk ? 0 : (int)F("nb", strat > 0 ? 1 : 0);
+    auto offN = [&, hp, nb, wv](const S &s, float o) {
+        const int j = (int)at(s);
+        for (int d = -nb; d <= nb; d++) {
+            const int i = j + d;
+            if (!d || i < 0 || i >= (int)hp.size())
+                continue;
+            const HP &h = hp[i];
+            o = std::min(o, std::fabs(s.x + s.rx - h.x) / h.sx + std::fabs(s.y + s.ry - h.y) / h.sy +
+                                wv * (std::fabs(VX(s) - h.vx) / 10.83f + std::fabs(VY(s) - h.vy) / 15.f) +
+                                (s.dashes != h.d ? 2.f : 0.f) + (s.st != h.st ? 1.f : 0.f));
+        }
+        return o;
+    };
+    auto cB = [&, cx, cy, cvx, cvy, fine, strat, nb](const Node &n) {
         const S &s = n.s;
-        float o = fine > 0 ? off(s) : 9, q = o < 1                 ? .0625f
-                                             : o < 2.5f            ? .25f
-                                             : o < 6 || strat <= 0 ? 1.f
-                                             : o < 12              ? 3.f
-                                                                   : 6.f;
+        float o = fine > 0 ? off(s) : 9;
+        if (nb > 0 && o >= 1)
+            o = offN(s, o);
+        float q = o < 1 ? .0625f : o < 2.5f ? .25f : o < 6 || strat <= 0 ? 1.f : o < 12 ? 3.f : 6.f;
         uint64_t h = 9 + (o < 1) + (o < 2.5f) + 4 * (o >= 6) + 8 * (o >= 12);
         h = mix(h, (uint64_t)(int64_t)std::floor((s.x + s.rx) / (cx * q) + j3));
         h = mix(h, (uint64_t)(int64_t)std::floor((s.y + s.ry) / (cy * q) + j4));
@@ -1853,8 +2290,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         return __builtin_fmaf(a, b, c9);
     };  // 哪几处“乘完再加”合成一条，照着原来编译器的合法写死，免得换个写法最后一位就不一样
     if (mode == 2 && s3 <= 0)
-        c.both = [&, hp, tg, al, dbon, wpen, cr, cx, cy, cvx, cvy, fine, strat, wv, j0, j1, j2, j3, j4, j5,
-                  j6](const Node &n, uint64_t *C, float *Z) {
+        c.both = [&, hp, tg, al, dbon, wpen, cr, cx, cy, cvx, cvy, fine, strat, wv, j0, j1, j2, j3, j4, j5, j6, nb,
+                  offN, wk, wka, wks](const Node &n, uint64_t *C, float *Z) {
             const S &s = n.s;
             const size_t j = at(s);
             const HP &h = hp[j];
@@ -1868,25 +2305,42 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                          fm(al, fm(vy - h.vy, g.uy, (vx - h.vx) * g.ux), fm(dx, g.ux, dy * g.uy))));
             if (p9 > 0)
                 Z[0] -= 3 * p9;
-            const float o = fm(3.f, (float)wm,
-                               fm(wv, std::fabs(vx - h.vx) / 10.83f + std::fabs(vy - h.vy) / 15.f,
-                                  std::fabs(dx) / h.sx + std::fabs(dy) / h.sy) +
-                                   (s.dashes != h.d ? 2.f : 0.f) + (s.st != h.st ? 1.f : 0.f)) +
-                            p9;
-            Z[1] = -o;
+            const float w9 = wk > 0 ? wtim(s) : 0.f;
+            if (wk > 0)
+                Z[0] -= wks * wka * w9;
+            if (trk)
+                Z[0] += ahd(s, j, wm);
+            const float o0 = fm(3.f, (float)wm,
+                                fm(wv, std::fabs(vx - h.vx) / 10.83f + std::fabs(vy - h.vy) / 15.f,
+                                   std::fabs(dx) / h.sx + std::fabs(dy) / h.sy) +
+                                    (s.dashes != h.d ? 2.f : 0.f) + (s.st != h.st ? 1.f : 0.f)) +
+                             p9,
+                        o = trk ? o0 + TQ * std::max(0, -(int)s.hl) : o0;
+            Z[1] = wk > 0 ? -(o + wks * wk * w9) : -o;
             const uint64_t w1 = (uint64_t)s.st | (uint64_t)s.dashes << 4 | (uint64_t)s.duck << 8 |
                                 (uint64_t)fr(s.dcd) << 12 | (uint64_t)fr(s.varT) << 20 | (uint64_t)fr(s.grace) << 28 |
                                 (uint64_t)s.coph << 40 | (uint64_t)fr(s.cow) << 44 |
                                 (uint64_t)(s.wrT > 0 ? 1 + (int)(std::fabs(s.wr) / 16) : 0) << 50,
                            w2 = DW2(n);
             const uint64_t c9 = cy9 ? 3000 + cd9(s, s.igt) : 0;
+            const uint64_t q9 = wk > 0 ? 0x3a00 + wqv(s, w9) : 0;
             auto dis = [&](uint64_t h9) {
+                if (wk > 0)
+                    h9 = mix(h9, q9);
                 if (z9)
                     h9 = mix(h9, 1000 + z9);
                 if (cy9)
                     h9 = mix(h9, c9);
+                if (trk && s.hl)
+                    h9 = mix(h9, 7000 + (std::abs(s.hl) < 8 ? s.hl : s.hl / 2 * 2));
                 if (s.sqf)
                     h9 = mix(h9, 177 + s.sqf);
+                if (tr9)
+                    h9 = mix(h9, tq9(s));
+                if (os9)
+                    h9 = exactOs(s, h9, true);
+                if (sb9)
+                    h9 = exactSn(s, h9, true);
                 if (s.hold)
                     h9 = mix(h9, (uint64_t)(s.gh + 77));
                 h9 = mix(h9, w1);
@@ -1897,8 +2351,10 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             a = mix(a, (uint64_t)(int64_t)std::floor(UX(s) / cvx + j1));
             a = mix(a, (uint64_t)(int64_t)std::floor(UY(s) / cvy + j2));
             C[0] = dis(a);
-            const float o1 = fine > 0 ? o : 9,
-                        q = o1 < 1                 ? .0625f
+            float o1 = fine > 0 ? (wk > 0 ? o + wks * wk * w9 : o) : 9;
+            if (nb > 0 && o1 >= 1)
+                o1 = offN(s, o1);
+            const float q = o1 < 1                 ? .0625f
                             : o1 < 2.5f            ? .25f
                             : o1 < 6 || strat <= 0 ? 1.f
                             : o1 < 12              ? 3.f
@@ -1911,6 +2367,110 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             b = mix(b, (uint64_t)(int64_t)std::floor(UY(s) / (cvy * q2) + j6));
             C[1] = dis(b);
         };
+    if (trk && F("trks", .4) > 0) {
+        const int nob = std::max(1, (int)F("nob", 4));
+        const float gp = F("trkp", 2), gv = F("trkv", 15);
+        auto z4 = [=](const Node &n) {
+            const S &s = n.s;
+            uint64_t h = 23;
+            h = mix(h, (uint64_t)(int64_t)std::floor((s.x + s.rx) / gp));
+            h = mix(h, (uint64_t)(int64_t)std::floor((s.y + s.ry) / gp));
+            h = mix(h, (uint64_t)(int64_t)std::floor(VX(s) / gv));
+            h = mix(h, (uint64_t)(int64_t)std::floor((s.st == PICKUP ? s.osy : s.vy) / gv));
+            if (s.th && !s.hold) {
+                h = mix(h, (uint64_t)(int64_t)std::floor(s.tx / 4.f));
+                h = mix(h, (uint64_t)(int64_t)std::floor(s.ty / 4.f));
+            }
+            return mix(h, (uint64_t)s.st | (uint64_t)s.duck << 5 | (uint64_t)(s.dcd > DT) << 6 |
+                              (uint64_t)std::min(5, fr(s.varT) / 3) << 7 | (uint64_t)(s.grace > DT) << 10 |
+                              (uint64_t)s.coph << 11 | (uint64_t)(s.wrT > 0) << 18 |
+                              (uint64_t)(s.st == PICKUP ? fr(s.pkT) : 0) << 20 | (uint64_t)n.pj << 26 |
+                              (uint64_t)s.hold << 27);
+        };
+        auto z3 = [&, hp, tg, nob](const Node &n, uint64_t c1, uint64_t &C, float &Z) {
+            const S &s = n.s;
+            const size_t j = at(s);
+            const HP &h = hp[j];
+            const TG &g = tg[j];
+            const int ob = (int)(mix(c1, 91) % nob);
+            const float cr9 = -(s.x + s.rx - h.x) * g.uy + (s.y + s.ry - h.y) * g.ux;
+            uint64_t q = mix(17 + ob, (uint64_t)(int64_t)std::floor(cu9[j] / 16));
+            q = mix(q, (uint64_t)(int64_t)std::floor((cr9 + 8) / 16));
+            q = mix(q, (uint64_t)s.hold | (uint64_t)(s.st == PICKUP) << 1 | (uint64_t)(s.st == DASH) << 2 |
+                           (uint64_t)s.dashes << 4 | (uint64_t)s.dsp << 8);
+            if (!s.hold) {
+                if (!s.th)
+                    q = mix(q, 991);
+                else
+                    q = mix(mix(q, (uint64_t)(int64_t)std::min(3.f, std::max(-4.f, std::floor((s.tx - s.x) / 24)))),
+                            (uint64_t)(int64_t)std::min(2.f, std::max(-3.f, std::floor((s.ty - s.y) / 24))));
+            }
+            if (os9)
+                q = mix(q, exactOs(s, 5, true));
+            C = q;
+            Z = ob == 1
+                    ? (float)(mix(c1, 77) & 0xffff) / 1024.f
+                    : along(s) + (ob == 2                      ? .3f * (VX(s) * g.ux + VY(s) * g.uy)
+                                  : ob == 3 && !s.hold && s.th ? -.5f * (std::fabs(s.tx - s.x) + std::fabs(s.ty - s.y))
+                                                               : 0.f);
+        };
+        c.cell4 = [&, z3, z4](const Node &n) {
+            uint64_t C;
+            float Z;
+            const uint64_t q = z4(n);
+            z3(n, q, C, Z);
+            return mix(C, q);
+        };
+        c.cell3 = [&, z3, z4](const Node &n) {
+            uint64_t C;
+            float Z;
+            z3(n, z4(n), C, Z);
+            return C;
+        };
+        c.score3 = [&, z3, z4](const Node &n) {
+            uint64_t C;
+            float Z;
+            z3(n, z4(n), C, Z);
+            return Z;
+        };
+        c.share3 = F("trks", .4);
+        c.share2 = (1 - c.share3) * F("share", .5);
+        c.eq3 = true;
+        if (c.both) {
+            auto b0 = c.both;
+            c.both = [&, b0, z3, z4](const Node &n, uint64_t *C, float *Z) {
+                b0(n, C, Z);
+                const uint64_t q = z4(n);
+                z3(n, q, C[2], Z[2]);
+                C[3] = mix(C[2], q);
+            };
+        }
+    }
+    if (os9 && mode == 2 && !c.eq3 &&
+        F("oss", .35) >
+            0) {  // 大堂经理早来几帧、晚来几帧的走法平分第三套名额：眼下不占便宜，一百多帧以后才用得上，不单独留位就会被挤光
+        auto k9 = [](const Node &n) {
+            return mix(exactOs(n.s, 5, true), (uint64_t)n.s.dashes);
+        };
+        auto c2 = c.cell2;
+        c.cell3 = k9;
+        c.score3 = c.score2;
+        c.cell4 = [k9, c2](const Node &n) {
+            return mix(c2(n), k9(n));
+        };
+        c.share3 = F("oss", .35);
+        c.share2 = (1 - c.share3) * F("share", .5);
+        c.eq3 = true;
+        if (c.both) {
+            auto b0 = c.both;
+            c.both = [b0, k9](const Node &n, uint64_t *C, float *Z) {
+                b0(n, C, Z);
+                C[2] = k9(n);
+                C[3] = mix(C[1], C[2]);
+                Z[2] = Z[1];
+            };
+        }
+    }
     c.prune = [=](const Node &n) {
         const S &s = n.s;
         if (s.exit)
@@ -2099,7 +2659,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     };
     std::vector<MG> mg;
     std::unordered_set<uint64_t> mseen;
-    std::vector<std::pair<float, uint32_t>> mv[3];
+    std::vector<std::pair<float, uint32_t>> mv[108];
     std::vector<char> isT(hp.size() + 1, 0);
     if (auto q = get("taus"))
         for (auto &z : q->a)
@@ -2186,7 +2746,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &z);
         return (z.tv_sec + z.tv_nsec * 1e-9) / nt;
     }; /* 只算真正在跑的时间：进程用掉的 CPU 时间除以线程数，被暂停或排不上核的时候不走 */
-    const double t0 = el();
+    double t0 = el();
     size_t lastn = 0, mxn = 0;
     float budget = F("sec", 1e9);
     int stopT = 0;
@@ -2201,7 +2761,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         if (auto rf = get("roots")) {
             std::ifstream in2(rf->s);
             std::string l;
-            if (std::getline(in2, l))
+            if (std::getline(in2, l) && l.find("\"same\"") == std::string::npos)
                 n = rootN(l);
         }
         LSim m(W);
@@ -2218,6 +2778,12 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                 continue;
             }
             tr.push_back(n);
+            if (c.adv) {
+                S &q9 = tr.back().s;
+                q9.hl =
+                    tr.size() > 1 ? tr[tr.size() - 2].s.hl : (int8_t)std::min(120, std::max(0, -(q9.igt - 1) - lead));
+                c.adv(tr.back());
+            }
             if (n.s.dead || n.s.exit)
                 break;
         }
@@ -2257,18 +2823,43 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             float d = std::fabs(z.x + z.rx - q.s.x - q.s.rx) + std::fabs(z.y + z.ry - q.s.y - q.s.ry) +
                       std::fabs(z.vx - q.s.vx) / 10.83f + std::fabs(z.vy - q.s.vy) / 15 +
                       (z.wrT > 0 != q.s.wrT > 0) * .5f + std::fabs(z.varT - q.s.varT) * 10 +
-                      std::fabs(std::max(0.f, z.dcd) - std::max(0.f, q.s.dcd)) * 10;
+                      std::fabs(std::max(0.f, z.dcd) - std::max(0.f, q.s.dcd)) * 10 +
+                      (q.s.st == PICKUP ? std::fabs(z.osx - q.s.osx) / 10.83f + std::fabs(z.osy - q.s.osy) / 15 +
+                                              std::fabs(z.pkT - q.s.pkT) * 60
+                                        : 0.f) +
+                      (!q.s.hold && q.s.th ? (z.th ? .2f * (std::fabs(z.tx - q.s.tx) + std::fabs(z.ty - q.s.ty)) : 20.f)
+                                           : 0.f) +
+                      (z.hold != q.s.hold) * 20.f;
             if (d < nd) {
                 nd = d;
                 ni = i;
             }
         }
         fprintf(stderr,
-                "t %d 解 x %.3f y %.3f v %.1f %.1f st%d d%d 死%d | 分 %.2f 名次 %zu/%zu 门槛 %.2f 同格 %d(最好 %.2f) "
-                "同态 %d 剪%d 最近 %.3f(分 %.2f)\n",
-                t + 1, q.s.x + q.s.rx, q.s.y + q.s.ry, q.s.vx, q.s.vy, q.s.st, q.s.dashes, q.s.dead, sc, rk, f.size(),
-                mn, same, bc, hit, (int)c.prune(q), nd,
+                "t %d hl%d 解 x %.3f y %.3f v %.1f %.1f st%d d%d 死%d | 分 %.2f 名次 %zu/%zu 门槛 %.2f 同格 %d(最好 "
+                "%.2f) 同态 %d 剪%d 最近 %.3f(分 %.2f)\n",
+                t + 1, (int)q.s.hl, q.s.x + q.s.rx, q.s.y + q.s.ry, q.s.vx, q.s.vy, q.s.st, q.s.dashes, q.s.dead, sc,
+                rk, f.size(), mn, same, bc, hit, (int)c.prune(q), nd,
                 f.empty() ? 0.f : (mode == 2 ? c.score2(f[ni]) : c.score(f[ni])));
+        if (getenv("TRKD") && !f.empty()) {
+            const S z = f[ni].s;
+            auto p9 = [&](const char *nm, const S &s) {
+                fprintf(
+                    stderr,
+                    "   %s hl%d x%.1f y%.1f v%.0f,%.0f st%d d%d 抱%d 奥%.0f,%.0f(%.0f,%.0f) 抓%.0f,%.0f %.3f duck%d\n",
+                    nm, (int)s.hl, s.x + s.rx, s.y + s.ry, s.vx, s.vy, s.st, s.dashes, (int)s.hold, s.tx, s.ty, s.tvx,
+                    s.tvy, s.osx, s.osy, s.pkT, s.duck);
+            };
+            p9("尺", q.s);
+            p9("近", z);
+            {
+                const float z9 = along(q.s);
+                size_t r9 = 0;
+                for (size_t i = 0; i < f.size(); i++)
+                    r9 += along(f[i].s) > z9;
+                fprintf(stderr, "   尺A t%d 分%.1f 名次%zu/%zu\n", t + 1, z9, r9, f.size());
+            }
+        }
         if (hit == 0 && same > 0) {
             auto pr = [&](const char *nm, const S &a) {
                 fprintf(stderr,
@@ -2328,7 +2919,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     };
     if (MM > 0)
         c.see = [&](uint32_t i, const Node &n) {
-            for (int L = lead; L <= lead + 2; L++) {
+            const int L0 = lead + (trk ? std::min(100, std::max(0, n.s.hl - 1)) : 0);
+            for (int L = L0; L <= L0 + 2 + trk; L++) {
                 int tau = n.s.igt + L;
                 if (tau < 1 || tau >= (int)hp.size() || !isT[tau])
                     continue;
@@ -2347,6 +2939,30 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             }
         if (!tr.empty())
             trace(t, f);
+        if (trk && getenv("TRKD")) {
+            float b1 = -1e9f, b2 = -1e9f;
+            S z1, z2;
+            size_t nh = 0;
+            for (size_t i = 0; i < f.size(); i++) {
+                const S &s = f[i].s;
+                const float z = along(s);
+                if (z > b1)
+                    b1 = z, z1 = s;
+                if (s.hold) {
+                    nh++;
+                    if (z > b2)
+                        b2 = z, z2 = s;
+                }
+            }
+            auto p9 = [&](const char *nm, const S &s, float z) {
+                fprintf(stderr, "   %s t%d hl%d 分%.1f x%.1f y%.1f v%.0f,%.0f st%d d%d 抱%d\n", nm, t + 1, (int)s.hl, z,
+                        s.x + s.rx, s.y + s.ry, s.vx, s.vy, s.st, s.dashes, (int)s.hold);
+            };
+            if (f.size())
+                p9("头名", z1, b1);
+            if (nh)
+                p9("抱着的头名", z2, b2);
+        }
         lastn = f.size();
         mxn = std::max(mxn, lastn);
         stopT = t + 1;
@@ -2354,8 +2970,10 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         if (F("v", 0) && t % 10 == 9)
             fprintf(stderr, "t %d 状态 %zu 用 %.0f 秒\n", t + 1, f.size(), q);
         if (MM > 0)
-            for (int L = lead; L <= lead + 2; L++) {
+            for (int L = lead; L <= lead + (trk ? 104 : 2); L++) {
                 auto &v = mv[L - lead];
+                if (v.empty())
+                    continue;
                 std::sort(v.begin(), v.end());
                 int got = 0, nd9 = 0, nt9 = 0;
                 for (auto &z : v) {
@@ -2371,7 +2989,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                         continue;
                     }
                     const S &s9 = f[z.second].s;
-                    mg.push_back({f.bk.pin(f.rc[z.second]), s9.igt + L, s9.igt, z.first + (ok9 ? 0.f : 50.f),
+                    mg.push_back({f.bk.pin(f.rc[z.second]), s9.igt + L, s9.igt,
+                                  z.first + (ok9 ? 0.f : 50.f) - (trk ? .1f * std::min(12, L - lead) : 0.f),
                                   s9.x + s9.rx, s9.y + s9.ry, s9.vx, s9.vy});
                     got += ok9;
                 }
@@ -2388,6 +3007,10 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         std::string l;
         while (std::getline(in, l)) {
             roots.push_back(rootN(l));
+            if (trk) {
+                S &q9 = roots.back().s;
+                q9.hl = (int8_t)std::min(120, std::max(0, -q9.igt - lead));
+            }
             maxL = std::max(maxL, -roots.back().s.igt);
         }
     } else

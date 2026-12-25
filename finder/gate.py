@@ -128,7 +128,7 @@ def ask(ch, H, st, tol, step, Ls, threads, lo, hi, pool):
         O.setdefault(i, {})[L] = v
     if not pool:
         ex.shutdown()
-    en = [(0, '起点')] + [(m[2], m[1]) for m in mh if m[2] is not None]
+    en = [(0, first_room(st))] + [(m[2], m[1]) for m in mh if m[2] is not None]
     return [
         dict(
             下标=i,

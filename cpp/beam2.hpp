@@ -11,7 +11,7 @@
 namespace beam2 {
 using namespace lite;
 // 动作 1 字节对齐成 16 位：mx+1 (2) my+1 (2) j(2: 0 松 1 按住 2 新按) g(1) x(1) z(1)
-typedef uint16_t Act;
+typedef uint32_t Act;
 inline Act mk(int mx, int my, int j, int g, int x = 0, int z = 0) {
     return (mx + 1) | (my + 1) << 2 | j << 4 | g << 6 | x << 7 | z << 8;
 }
@@ -162,7 +162,7 @@ static const bool FACE = getenv("FACE") != nullptr;
 inline void gen(const LSim &m, const Node &n, std::vector<Act> &o, const Opt &op) {
     const S &s = n.s;
     o.clear();
-    if (m.W.skS || !m.W.dts.empty())
+    if (m.W.skS || m.W.osS || !m.W.dts.empty())
         m.setDT(s); /* 有慢动作的房间：各个状态的一帧不一样长，拿来比之前先定好 */
     bool near = thNear(s, 8);
     if (s.st == PICKUP) {
@@ -227,8 +227,10 @@ inline void gen(const LSim &m, const Node &n, std::vector<Act> &o, const Opt &op
     }
     if (s.st == ATTRACT || s.st == DUM) {
         o.push_back(mk(0, 0, 0, 0));
+        if (s.lk == 9 && !s.og && (s.varT > 0 || std::fabs(s.vy) < 55))
+            o.push_back(mk(0, 0, 1, 0));
         return;
-    }
+    }  // 按下杂物开关以后那 91 帧：按不按住跳，窜得多高、落得多快不一样
     if (s.st == SWIM) {
         for (int mx = -1; mx <= 1; mx++)
             for (int my = -1; my <= 1; my++)
@@ -398,6 +400,8 @@ inline bool MVN9(const LSim &m, const S &s, int px, int py) {
             if (q[i].on && hit(x, y, w, h, q[i].x, q[i].y, W.tsb[i].w, q[i].h >= 0 ? q[i].h : W.tsb[i].h))
                 return true;
     }
+    if (W.trK == 3 && hit(x, y, w, h, W.trX, W.trY + s.dsm, 32, 16))
+        return true;
     return W.hasSG && hit(x, y, w, h, W.sg.x + (W.sgV ? 0 : s.sgx), W.sg.y + (W.sgV ? s.sgx : 0), W.sg.w, W.sg.h);
 }
 // 一帧里在人物之前动人的那几样（风、下沉平台）：动作表要按它们动完以后的位置算，不然刚好够得着的那一帧蹬不了墙
@@ -594,6 +598,53 @@ inline uint64_t exactGl(const S &s, uint64_t h) {  // 水母：每只的位置�
         }
     return h;
 }
+inline uint64_t exactOs(
+    const S &s, uint64_t h,
+    bool
+        co) {  // 大堂经理：走到哪一步、还等几帧、在哪；慢动作倍率；关卡时钟错开多少。co：只看个大概（分格用），但早来几帧、晚来几帧分得开
+    auto &o = s.os9;
+    const int w = (int)std::lround(std::max(0.f, o.wt) * 60);
+    if (co) {
+        h = mix(h, (uint64_t)(uint8_t)o.st << 40 | (uint64_t)(uint8_t)o.ph << 32 |
+                       (uint64_t)(uint32_t)(o.st < 2    ? w
+                                            : o.st == 5 ? 5000 + (int)std::floor(o.y / 4)
+                                                        : 1000));
+        if (o.st == 1 || (o.st == 0 && o.ph == 2 && w <= 36)) {
+            const int rem = w + (o.st == 0 ? 21 : 0);
+            static const auto pw = [] {
+                std::array<float, 128> a;
+                for (int i = 0; i < 128; i++)
+                    a[i] = 1.f - (float)std::pow(0.01, i / 60.0);
+                return a;
+            }();  // rem：还有几帧开冲；镜头每帧往人那边靠 7.4%，他竖着每帧最多挪 1.67 像素
+            const float cm = s.cmx + ((float)s.x + s.rx - 160.f - s.cmx) * pw[std::min(127, rem)],
+                        cy = (float)s.y - (s.duck ? 3.f : 5.5f), lim = rem * 1.6667f,
+                        py = o.y + std::max(-lim, std::min(lim, cy - o.y));
+            h = mix(h, (uint64_t)(uint32_t)(int)std::floor(cm / 4) << 32 | (uint32_t)(int)std::floor(py / 4));
+        } else if (o.st == 2)
+            h = mix(h, (uint64_t)(uint32_t)(int)std::floor(o.x / 4) << 32 | (uint32_t)(int)std::floor(o.y / 2));
+        return h;
+    }
+    h = mix(h, (uint64_t)(uint8_t)o.st << 56 | (uint64_t)(uint8_t)o.ph << 48 | (uint64_t)o.fl << 40 |
+                   (uint64_t)(uint8_t)o.ai << 32 | (uint64_t)(uint32_t)(int)std::lround(std::max(0.f, o.wt) * 240));
+    h = mix(h, (uint64_t)(uint32_t)(int)std::floor(o.x * 4) << 32 | (uint32_t)(int)std::floor(o.y * 4));
+    h = mix(h, (uint64_t)(uint32_t)(int)std::lround(o.spd) << 32 | (uint32_t)(int)std::lround(o.tr * 64));
+    return mix(h, (uint64_t)(uint32_t)(int)std::lround((o.ta - s.igt * 0.0166667f) * 480) << 32 |
+                      (uint32_t)(int)std::floor(s.cmx));
+}
+inline uint64_t exactSn(const S &s, uint64_t h, bool co) {  // 雪球。co：只看个大概（分格用），已经飞到人后面的不管
+    auto &o = s.sn9;
+    const bool on = (o.fl & 3) == 3;
+    if (co)
+        return !on || o.x < s.x - 24
+                   ? mix(h, 0x5e00 + (o.fl & 7))
+                   : mix(h, (uint64_t)(uint32_t)(int)std::floor(o.x / 12) << 32 | (uint32_t)(int)std::floor(o.ay / 12));
+    if (!o.fl)
+        return h;
+    h = mix(h, fb(o.x) << 32 | fb(o.ay));
+    return mix(h,
+               (fb(o.sc) << 32 | fb(o.rt)) ^ (uint64_t)o.fl << 13 ^ (uint64_t)(uint32_t)(int)std::floor(s.cmx) << 40);
+}
 inline uint64_t exactSk(
     const S &s, uint64_t h,
     bool co) {  // 追踪怪：每只的位置、速度、走到哪一步；慢动作倍率；镜头按 2 像素分格（怪在屏幕外又离得远就看不见人）
@@ -620,6 +671,54 @@ inline uint64_t exactSk(
     }
     return h;
 }
+// 有些按法走出来一模一样，排在后面的反正会当重复去掉：蹲着时普通冲和蹲冲一样；抓的那一侧没有墙，抓不抓一样；人正倒着飞、脸前没有墙，按不按脸朝的方向一样。先认出来就不走了，结果不变。加 -DCHKSC 编译照样走一遍来核对
+struct Same9 {
+    bool on = false, z = false, mx = false, pj = false, g[2] = {true, true};
+    int fc = 1;
+    uint64_t b[16];
+    void set(const LSim &m, const S &s, const std::vector<Act> &as, bool mo, bool pj_) {
+        on = false;
+        if (s.st != NORMAL || s.freeze > 0 || s.hold || s.gh >= 0 || s.fmT > 0 || s.fgh)
+            return;
+        const World &W = m.W;
+        const float ax = std::fabs(s.vx) * DT + 24, ay = std::fabs(s.vy) * DT + 24;
+        if (s.x - ax < W.bl || s.x + ax > W.br || s.y - 11 - ay < W.bt || s.y + ay > W.bb)
+            return;  // 可能出房的不管：出房的要一个个记
+        fc = s.face;
+        pj = pj_;
+        z = s.duck;
+        mx = false;
+        g[0] = g[1] = true;
+        bool hg = false;
+        for (Act a : as)
+            hg |= a >> 6 & 1;
+        if (hg && !thNear(s, 8))
+            for (int d = -1; d <= 1; d += 2)
+                g[d > 0] = m.wjc(s, d) || m.climbChk(s, d, -1) || m.climbChk(s, d, -2);
+        if (mo && s.vx * s.face < 0 && std::fabs(s.vx) >= 17 && s.jb <= 0 && s.xb <= 0 && s.zb <= 0 && s.wbT <= 0 &&
+            s.elT <= 0 && m.noR(Far::SOL, s.x - 32.f, s.y - 43.f, 64, 75))
+            mx = !m.wjc(s, s.face);
+        on = z || !g[0] || !g[1] || mx;
+        if (on)
+            memset(b, 0, sizeof b);
+    }
+    bool dup(Act a) {
+        if (!on || a >> 9)
+            return false;
+        if (z && (a >> 8 & 1))
+            a ^= 3 << 7;
+        const int d = (a & 3) - 1;
+        if ((a >> 6 & 1) && !g[(d ? d : fc) > 0])
+            a &= ~(1 << 6);
+        if (mx && !d && !(a >> 7) && ((a >> 4 & 3) == 0 || ((a >> 4 & 3) == 1 && pj)))
+            a = (Act)((a & ~3) | (fc + 1));
+        uint64_t &w = b[a >> 6];
+        const uint64_t t = 1ull << (a & 63);
+        const bool r = w & t;
+        w |= t;
+        return r;
+    }
+};
 inline uint64_t exact(const Node &n, bool co = false) {
     const S &s = n.s;
     uint64_t h = 1;
@@ -797,6 +896,8 @@ inline uint64_t exact(const Node &n, bool co = false) {
         h = mix(h, s.skb);
     if (s.hgt || s.lk)
         h = mix(h, (uint64_t)s.hgt << 9 | (uint64_t)s.lk << 4 | 11);
+    if (s.kyg)
+        h = mix(h, 0x6b79);
     if (s.skq)
         h = mix(h, ((uint64_t)(uint16_t)s.skm.x << 48 | (uint64_t)(uint16_t)s.skm.y << 32 | fb(s.skm.vx + s.skm.rx)) ^
                        fb(s.skm.vy + s.skm.ry) << 16 ^ s.skq);
@@ -810,6 +911,10 @@ inline uint64_t exact(const Node &n, bool co = false) {
         h = mix(h, fb(s.atW));
     if (S::SK)
         h = exactSk(s, h, co);
+    else if (S::OS)
+        h = exactOs(s, h, co);
+    else if (S::SN9)
+        h = exactSn(s, h, co);
     else if (HAS(pf))
         for (int i = 0; i < 8; i++)
             if (s.pf[i].ph)
@@ -871,8 +976,12 @@ struct Cfg {
     std::function<uint64_t(const Node &)> cell3;
     std::function<float(const Node &)> score3;
     double share3 = 0;
-    std::vector<float> band, quota;         // 第二套挑法：另一种格子和打分，占 share2 的束宽
-    std::function<int(const Node &)> goal;  // goal: 0 否 1 记下并结束 2 记下并继续 -1 剪掉
+    std::vector<float> band, quota;   // 第二套挑法：另一种格子和打分，占 share2 的束宽
+    std::function<void(Node &)> adv;  // 走完一步以后给状态记账（对着底稿第几帧），挑之前、存之前各调一次，结果要一样
+    bool nodash = false;              // 不许按冲刺、蹲冲
+    bool eq3 = false;
+    std::function<uint64_t(const Node &)> cell4;  // 第三套名额按 cell3 的大格子平分，大格子里按 cell4 去重
+    std::function<int(const Node &)> goal;        // goal: 0 否 1 记下并结束 2 记下并继续 -1 剪掉
     std::function<void(const Node &, uint64_t *, float *)>
         both;  // 两套（三套）格子和分数一次算完，给了就不再逐个调上面那几个
     std::function<void(uint32_t, const Node &)>
@@ -981,7 +1090,7 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
     int firstGoal = -1;
     const bool wy = windy(W);
     bool two = c.share2 > 0 && c.cell2, three = two && c.share3 > 0 && c.cell3;
-    Arr<uint64_t> c1, c2, c3, ex;
+    Arr<uint64_t> c1, c2, c3, c4, ex;
     Arr<float> s1, s2, s3;
     Arr<uint32_t> par;
     Arr<Act> act;
@@ -1054,6 +1163,88 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
         for (auto &z : o)
             ix.push_back(z.i);
     };
+    struct Q9 {
+        float s;
+        uint32_t i;
+        uint64_t e;
+    };
+    std::vector<Q9> q9, q8;
+    std::vector<uint32_t> g9q, gn9, gt9;
+    std::vector<uint64_t> gk9;
+    auto pickQ =
+        [&](std::vector<uint32_t> &ix,
+            int w) {  // 大格子（c3）平分：每个大格子里先按小格子（c4，已经混进了 c3）留第一名，再按 s3 取前 K 个
+            q9.clear();
+            g9q.clear();
+            gn9.clear();
+            gk9.assign(1 << 18, 0);
+            gt9.assign(1 << 18, 0);
+            const uint64_t *mc = c3.d();
+            so.run(U, c4.d(), s3.d(), ex.d(), [&](const K9 *i, const K9 *e) {
+                while (i < e) {
+                    const uint64_t cc = i->c, m = mc[i->i] | 1;
+                    size_t h = m * 0x9e3779b97f4a7c15ull >> 46;
+                    while (gk9[h] && gk9[h] != m)
+                        h = (h + 1) & 0x3ffff;
+                    if (!gk9[h]) {
+                        gk9[h] = m;
+                        gt9[h] = (uint32_t)gn9.size();
+                        gn9.push_back(0);
+                    }
+                    gn9[gt9[h]]++;
+                    g9q.push_back(gt9[h]);
+                    q9.push_back({s3[i->i], i->i, ex[i->i]});
+                    while (i < e && i->c == cc)
+                        i++;
+                }
+            });
+            const size_t G = gn9.size();
+            size_t lo = 0, hi = 1;
+            for (uint32_t z : gn9)
+                hi = std::max<size_t>(hi, z);
+            auto tot = [&](size_t K) {
+                size_t t = 0;
+                for (uint32_t z : gn9)
+                    t += std::min<size_t>(K, z);
+                return t;
+            };
+            if (tot(hi) <= (size_t)w)
+                lo = hi;
+            else
+                while (lo < hi) {
+                    size_t m = (lo + hi + 1) / 2;
+                    if (tot(m) <= (size_t)w)
+                        lo = m;
+                    else
+                        hi = m - 1;
+                }
+            static const bool dbg9 = getenv("TRKD") != nullptr;
+            if (dbg9)
+                fprintf(stderr, "   大格子 %zu 每格 %zu 候选 %zu\n", G, lo, U.size());
+            std::vector<size_t> st9(G + 1, 0), at9;
+            for (size_t g = 0; g < G; g++)
+                st9[g + 1] = st9[g] + gn9[g];
+            at9.assign(st9.begin(), st9.end() - 1);
+            q8.resize(q9.size());
+            for (size_t z = 0; z < q9.size(); z++)
+                q8[at9[g9q[z]]++] = q9[z];
+            ix.clear();
+            size_t more = (size_t)w > tot(lo) ? (size_t)w - tot(lo) : 0;
+            for (size_t g = 0; g < G; g++) {
+                auto b = q8.begin() + st9[g], e = q8.begin() + st9[g + 1];
+                const size_t n9 = gn9[g];
+                size_t K = std::min(lo, n9);
+                if (K < n9 && more > 0) {
+                    K++;
+                    more--;
+                }
+                if (K < n9)
+                    std::nth_element(b, b + K, e,
+                                     [](const Q9 &a, const Q9 &d) { return a.s != d.s ? a.s > d.s : a.e < d.e; });
+                for (size_t z = 0; z < K; z++)
+                    ix.push_back((b + z)->i);
+            }
+        };
     auto pickM = [&](std::vector<uint32_t> &ix, int w) {
         std::sort(ix.begin(), ix.end(), [&](uint32_t a, uint32_t b) {
             if (c2[a] != c2[b])
@@ -1128,7 +1319,7 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                         : 160.f;
     };  // 触碰开关全碰亮以后，门走了几帧
     const bool slow =
-        W.skS ||
+        W.skS || W.osS ||
         !W.dts
              .empty();  // 有慢动作的房间：各个状态的一帧不一样长，展开之前先定好（step 里每一步开头也会定），和走的先后无关
     Far far;
@@ -1145,12 +1336,19 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
     std::vector<Act> as;
     std::vector<uint32_t> A, B9, C9, ct, li, nsl, nrc;
     std::vector<char> in;
+#ifdef CHKSC
+    static const bool CK9 = true;
+#else
+    static const bool CK9 = false;
+#endif
+    Same9 sm;
+    const bool mxOK = W.bump.empty() && !W.pfN && !W.hasPf && !W.skS && W.skT.empty();
     for (int t = 0; t < c.T && !F.empty(); t++) {
         LSim m(W);
         m.far = &far;
         const size_t P = F.size();
         uq.clear();
-        for (auto p : {&c1, &c2, &c3, &ex})
+        for (auto p : {&c1, &c2, &c3, &c4, &ex})
             p->n = 0;
         for (auto p : {&s1, &s2, &s3})
             p->n = 0;
@@ -1164,9 +1362,11 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
             par.add((uint32_t)i);
             act.add(a);
             if (c.both) {
-                uint64_t C[3];
+                uint64_t C[4];
                 float Z[3];
                 c.both(n, C, Z);
+                if (c.eq3)
+                    c4.add(C[3]);
 #ifdef CHKSC
                 if (C[0] != c.cell(n) || C[1] != c.cell2(n) || Z[0] != c.score(n) || Z[1] != c.score2(n)) {
                     fprintf(stderr, "两种算法不一样 t%d %d %d %d %d | %.9g %.9g | %.9g %.9g\n", t, C[0] != c.cell(n),
@@ -1197,6 +1397,8 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                 if (three) {
                     c3.add(c.cell3(n));
                     s3.add(c.score3(n) + st9);
+                    if (c.eq3)
+                        c4.add(c.cell4(n));
                 }
             } else if (c.macro)
                 c2.add(c.macro(n));
@@ -1225,6 +1427,7 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                     pa.s); /* 父亲按在内存里挨着的次序走，不按名次跳着读；和次序有关的几处（重复的留谁、出房的结算、不用截断时的排法）都按名次来 */
             m.look(pa.s);
             const Node &f = pa;
+            sm.on = false;
             if (paused(W, f.s))
                 as.assign(1, mk(0, 0, 0, 0)); /* 暂停中：按什么都一样 */
             else if (wy || f.s.chs) {
@@ -1235,10 +1438,23 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
             } else {
                 gen(m, f, as, c.op);
                 genMore(m, f, as, c.op);
+                sm.set(m, f.s, as, mxOK, f.pj);
+            }
+            if (c.nodash) {
+                size_t u9 = 0;
+                for (Act z9 : as)
+                    if (!(z9 >> 7 & 3) || (z9 & 0x8000))
+                        as[u9++] = z9;
+                as.resize(u9);
+                if (as.empty())
+                    as.push_back(mk(0, 0, 0, 0));
             }
             int sn = 0;
             for (Act ac : as) {
                 if (c.filt && !c.filt(f, ac))
+                    continue;
+                const bool sk9 = sm.dup(ac);
+                if (sk9 && !CK9)
                     continue;
                 Node &n = ch;
                 ly.copy(&n, &f);
@@ -1247,6 +1463,8 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                     continue;
                 if (n.s.exit)
                     fixExit(n.s);
+                if (c.adv)
+                    c.adv(n);
                 if (c.prune && c.prune(n))
                     continue;
                 if (n.s.exit) {
@@ -1257,6 +1475,12 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                 bool du = false;
                 for (int q = 0; q < sn; q++)
                     du |= sx[q] == x;
+                if (sk9 && !du) {
+                    static std::atomic<int> nb{0};
+                    if (++nb < 20)
+                        fprintf(stderr, "先认重复认错了 键%d st%d x%d y%d vx%.2f vy%.2f 脸%d 蹲%d\n", (int)ac,
+                                (int)f.s.st, f.s.x, f.s.y, f.s.vx, f.s.vy, (int)f.s.face, (int)f.s.duck);
+                }
                 if (du)
                     continue;
                 if (sn < 128)
@@ -1304,7 +1528,10 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                     A.push_back(i);
                 }
             if (three) {
-                pick(C9, (int)(c.width * c.share3), 2);
+                if (c.eq3)
+                    pickQ(C9, (int)(c.width * c.share3));
+                else
+                    pick(C9, (int)(c.width * c.share3), 2);
                 for (uint32_t i : C9)
                     if (!in[i])
                         A.push_back(i);
@@ -1355,6 +1582,8 @@ inline void run(Result &R, const World &W, const std::vector<Node> &roots, const
                         n = &ch;
                     }
                     apply(m, *n, act[q]);
+                    if (c.adv)
+                        c.adv(*n);
                     if (c.see)
                         c.see(j, *n);
                     ly.pack(F.at(k), n);

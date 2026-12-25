@@ -11,7 +11,7 @@ import tempfile
 import tas
 
 KEEP = re.compile(r'^(StunPause|EndStunPause|StunPauseMode|SkipInput|SkipAutoInput|SaveAndQuitReenter)\b', re.I)
-ANALOG = re.compile(r'^Analog(?:ue)?Mode\b', re.I)
+ANALOG = re.compile(r'^Analog(?:ue)?Mode\b[\s,]*(\w*)', re.I)
 TIME = re.compile(r'^(ChapterTime|FileTime)\s*:\s*([0-9:.]+)\s*\((\d+)\)\s*$', re.I)
 FRAME = re.compile(r'^\d+\s*(,.*)?$')
 MENU = re.compile(r'^\s*1\s*,\s*J\s*,\s*F\s*,\s*180\s*$', re.I)  # 摇杆朝下加跳：在菜单里往下选
@@ -122,13 +122,23 @@ def _menu_fix(lines, start):
     return out
 
 
+def _mode_at(lines, start, end, mode):
+    """第 start 行时摇杆模式是 mode，走到第 end 行时是什么"""
+    for s in lines[start - 1 : end - 1]:
+        m = ANALOG.match(s.strip())
+        if m and m[1]:
+            mode = m[1].capitalize()
+    return mode
+
+
 def convert(path, start_line, analog='Ignore'):
-    """从摊开以后的第 start_line 行换算到底。遇到保存退出重进，就接着换算后面的，各段连成一份。"""
+    """从摊开以后的第 start_line 行换算到底，analog 是那一行时的摇杆模式。遇到保存退出重进，就接着换算后面的，各段连成一份。"""
     parts, offset = [], 0
     with tempfile.TemporaryDirectory() as d:
         flat = os.path.join(d, os.path.basename(path))
+        lines = _menu_fix(flatten(path), start_line)
         with open(flat, 'w', encoding='utf-8') as f:
-            f.write('\n'.join(_menu_fix(flatten(path), start_line)) + '\n')
+            f.write('\n'.join(lines) + '\n')
         for _ in range(20):
             plan = tas.window(tas.load(flat, start_line, None, analog), offset, 1000000, 'celeste_ai')
             parts += plan['inputs']
@@ -136,5 +146,6 @@ def convert(path, start_line, analog='Ignore'):
             after = source.get('following_location')
             if not source.get('save_quit_reenter') or not after:
                 break
+            analog = _mode_at(lines, start_line, after[0], analog)
             start_line, offset = after
     return parts

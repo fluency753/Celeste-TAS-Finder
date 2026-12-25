@@ -8,6 +8,8 @@ from paths import DATA
 f32 = lambda x: struct.unpack('f', struct.pack('f', x))[0]
 _n = {}
 _nd = {}
+_lk = {}
+_sb = {}
 DT = f32(0.0166667)
 GT = [
     'Collider.height',
@@ -56,7 +58,11 @@ def fields(ch, D):
     _n.clear()
     for t, f in dict(
         **(
-            dict(LockBlock=['opening'], Key=['sprite.CurrentAnimationFrame', 'sprite.animationTimer', 'StartedUsing'])
+            dict(
+                LockBlock=['opening'],
+                Key=['sprite.CurrentAnimationFrame', 'sprite.animationTimer', 'StartedUsing', 'follower.HasLeader'],
+                **(dict(ClutterSwitch=['pressed']) if ch[0] == '3' else {}),
+            )
             if ch[0] in '357'
             else dict(HeartGemDoor=['Counter']) if ch[0] == '8' else {}
         ),
@@ -70,7 +76,7 @@ def fields(ch, D):
 
 def take(ch, r):
     """在 held.take 之前调。门、裂开的墙整条取走（不再当“照人类时间走的实心块”），开关和怪把接上去的那几样取走"""
-    X = {k: {} for k in ('tg', 'sk9', 'crk', 'dsp', 'ctl', 'tsw', 'trg', 'key')}
+    X = {k: {} for k in ('tg', 'sk9', 'crk', 'dsp', 'ctl', 'tsw', 'trg', 'key', 'cls')}
     X['tgon'] = ch[0] in '579'
     if not _n:
         return X
@@ -99,7 +105,13 @@ def take(ch, r):
         n = _n[t]
         b = m and mapent(ch).get((m[1], int(m[2])))
         if t == 'Key':
-            X['key'][k] = {q[0] - f0: q[n : n + 3] for q in v}
+            X['key'][k] = {q[0] - f0: q[n : n + 4] + [q[1], q[2]] for q in v}
+            continue  # 动画第几张、计时、开始用了没有、跟着人没有、在哪
+        if t == 'ClutterSwitch':  # 杂物开关：没按下时在哪、哪一帧按下、是哪间房
+            i = next((q[0] - f0 for q in v if q[n]), None)
+            o[k] = [q[:n] for q in v]
+            if i is not None and m and not v[0][n]:
+                X['cls'][k] = (v[0][1], v[0][2], i, m[1])
             continue
         if t in ('LockBlock', 'HeartGemDoor'):  # 人走近了才开始开的：记下位置、哪一帧开始、是哪间房
             i = next((q[0] - f0 for q in v if q[n]), None)
@@ -343,8 +355,50 @@ def doorrest(X, al, J, key, y, more=60):
             o.write(' '.join(v) + '\n')
 
 
+def lkon(ch):
+    """这一章有没有锁或者杂物开关：有的要多录几样"""
+    if ch not in _lk:
+        t = open(f'{DATA}/{ch}.map', 'rb').read()
+        _lk[ch] = b'"lockBlock"' in t or b'"colorSwitch"' in t or b'"clutterSwitch"' in t
+    return _lk[ch]
+
+
+def snowon(ch):
+    """这一章有没有雪球：有的要多录几样"""
+    if ch not in _sb:
+        _sb[ch] = b'"windAttackTrigger"' in open(f'{DATA}/{ch}.map', 'rb').read()
+    return _sb[ch]
+
+
 def trig(X, al, J):
-    """锁着的方块（带着钥匙走近 60 像素）、水晶之心大门（走近 80 像素）：开始开以后走法是定死的，人早到几帧就整张表提前几帧。只管这一间里除了它没有别的东西在变、钥匙是带进来的"""
+    """锁着的方块（带着钥匙走近 60 像素）、水晶之心大门（走近 80 像素）、杂物开关（往下冲着踩上去）：开始以后走法是定死的，人早几帧就整张表提前几帧。只管这一间里除了它没有别的东西在变。
+    trg：[1 锁 2 大门 3 杂物开关, x, y, 底稿第几行触发, 早几帧触发表要提前几帧, 锁：钥匙就在这一间的 [x, y, 第几行碰到]；开关：[人进剧情状态几帧]]"""
+    C = [z for z in X.get('cls', {}).values() if al[0] < z[2] <= al[-1]]
+    if (
+        len(C) == 1
+        and J.get('xs', {}).get('dy')
+        and not any(k in J for k in ('boss', 'bb', 'os'))
+        and not any(al[0] < z[3] <= al[-1] for z in X['trg'].values())
+    ):
+        T = {
+            ty(k)
+            for k, (w, L) in X['xs'].items()
+            if w and any(z[1] >= al[0] and z[0] <= al[-1] and (z[0] > al[0] + 2 or z[1] < al[-1]) for z in L)
+        }
+        x, y, i0, _ = C[0]
+        t = next(t for t, i in enumerate(al) if i >= i0)
+        d = 0
+        i = i0
+        st = X.get('st') or {}
+        tm = X['tm']
+        while st.get(i) == 11:
+            i += 1
+        d = (
+            round((tm[i] - tm[i0]) / 170000) if i > i0 and i in st else 91
+        )  # 剧情状态多少帧（1.5 秒，加上开头结尾各一下，是 91）
+        if T <= {'ClutterBlockBase', 'ClutterSwitch'} and t > 2 and 80 < d < 100:
+            J['trg'] = [3, x, y, t, [], [d]]  # 杂物块深度 8999，表里它提前一行：没按下时最多看到第 t - 2 行
+        return
     if not X.get('trg'):
         return
     Z = [z for z in X['trg'].values() if al[0] < z[3] <= al[-1]]
@@ -358,7 +412,6 @@ def trig(X, al, J):
         and T <= {'LockBlock' if Z[0][0] == 1 else 'Solid'}
         and J.get('xs', {}).get('dy')
         and not any(k in J for k in ('boss', 'bb', 'os'))
-        and not (Z[0][0] == 1 and Z[0][4] in X['keys'])
     ):
         k, x, y, i0, _ = Z[0]
         t = (
@@ -370,6 +423,18 @@ def trig(X, al, J):
             J['trg'] = [k, x, y, t]
         if t > 0 and k == 1:
             J['trg'].append(lockshift(X, al, t, i0))
+            R = next(
+                (v for v in X['key'].values() if i0 in v and v[i0][2] and not (v.get(i0 - 1) or [0, 0, 1])[2]), None
+            )
+            h = R and R.get(al[0])
+            if h is None and R or h and not h[3]:  # 进房时还没拿着：钥匙就在这一间，要先碰到它
+                q = next((t for t, i in enumerate(al) if i in R and R[i][3]), None)
+                p = R.get(al[max(0, (q or 1) - 1)])
+                if q and p and q <= t:
+                    J['trg'].append([p[4], p[5], q])
+                else:
+                    del J['trg']
+                    return
         elif t > 0:
             doorrest(X, al, J, next(q for q, z in X['trg'].items() if z is Z[0]), y)
 

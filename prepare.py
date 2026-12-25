@@ -56,7 +56,7 @@ def main():
         with Sim(c['start']) as s:
             y = s.ask(dict(req(expand(keys), ch), stop_on_death=ch not in TOL, rows='last'))
         dead = sum(e[1] == 'death' for e in y.get('events') or [])
-        ok = not dead and y.get('stop') in ('cutscene', 'unsupported', 'save_quit')
+        ok = not dead and y.get('stop') in ('cutscene', 'unsupported', 'save_quit', 'return_to_map', 'complete')
         bad += not ok
         print(
             f"{ch:4} {'好了' if ok else '不对'}：{round((y.get('time') or 0) / 170000)} 帧，停在 {y.get('room')} 的 {y.get('detail')}，死 {dead} 次",

@@ -34,7 +34,13 @@ def cli():
     p.add_argument('--no-climb', action='store_true')
     p.add_argument('--id', default='')
     p.add_argument('--数', '--count', dest='dry', action='store_true')
-    return p.parse_args()  # --数：只数还要做多少个任务，不搜
+    p.add_argument('--own', action='store_true')
+    z = p.parse_args()  # --数：只数还要做多少个任务，不搜。--own：多做 own 这一步
+    S = z.stages.split(',')
+    if z.own and 'own' not in S:
+        S.insert(S.index('wide') + 1 if 'wide' in S else len(S), 'own')
+    z.stages = ','.join(S)
+    return z
 
 
 ZZ = cli()
@@ -85,6 +91,25 @@ WIDE = [
     'cx=.5,cy=.5,strat=1',
 ]  # 宽管道：离稿子远到三四十像素的走法也留，能找到一部分换走法；一个进程 0.5～1 GB
 
+OWN = [
+    '--stride',
+    '60',
+    '--hor',
+    '330',
+    '--width',
+    '150000',
+    '--sec',
+    '2400',
+    '--mout',
+    '900',
+    '--M',
+    '8',
+    '--B',
+    '45',
+    '--x',
+    'cx=.5,cy=.5,strat=1,trk=1,trks=.6,trkb=20,trkc=48',
+]  # 各自对帧的宽搜：每个状态自己记着现在相当于底稿第几帧，前面大段落后、后面才追回来的走法也留得住
+
 
 def init():
     os.setpgrp()
@@ -97,6 +122,7 @@ def job(a):  # 一间房（scan）或几间连搜（chain）
         r = subprocess.run(['python3', os.path.join(HERE, 'chain.py')] + args, capture_output=True, text=True, cwd=ROOT)
         return a, r.returncode, runsec() - t, (r.stdout or '')[-300:]
     j, o, sec = scan.scan_room(extra)
+    rest()
     s = next((w for w in o if w.get('sum')), None)
     return (
         a,
@@ -369,6 +395,21 @@ def combine(ex, ch, st, tol, H, G, base, tend):
     return best, n
 
 
+def pick_rooms(want, names):
+    """--rooms 写的是哪几间。数字和“起-止”是第几次进房，从 0 数；别的当房名，同一间进过几次就都算上。有对不上的就停下，不悄悄跳过"""
+    out, bad = [], []
+    for r in filter(None, (x.strip() for x in want.split(','))):
+        m = re.fullmatch(r'(\d+)(?:-(\d+))?', r)
+        got = range(int(m[1]), int(m[2] or m[1]) + 1) if m else [j for j, name in enumerate(names) if name == r]
+        if not got or max(got) >= len(names):
+            bad.append(r)
+        out += got
+    if bad:
+        have = '，'.join(f'{j} {name}' for j, name in enumerate(names))
+        sys.exit(f'--rooms 里这几项对不上：{"，".join(bad)}。能写第几间或者房名，这份稿子有：{have}')
+    return out
+
+
 def main():
     ch = ZZ.ch
     st = os.path.abspath(ZZ.start) if ZZ.start else CH[ch]['start']
@@ -384,31 +425,20 @@ def main():
     end = TBEG + ZZ.min * 60
     with Sim(st) as s:
         rh = play(s, H, ch, tol)
+    rest()  # 母进程放完底稿，手里的也关掉
     mh = rooms(rh)
     Tm = rh['times']
     base = dict(end=[rh['stop'], rh['detail']], deaths=sum(v[1] == 'death' for v in rh['events']), time=rh['time'])
     lo, hi = map(int, ZZ.frames.split('-')) if ZZ.frames else (0, len(H))
-    nm = lambda j: mh[j - 1][1] if j else '起点'
+    r0 = first_room(st)
+    nm = lambda j: mh[j - 1][1] if j else r0
     if not rh['times'] or (rh['stop'] in ('death', 'error')):
         sys.exit(f'这份稿子自己就放不完：{base}')
     print(
         f"原稿 {ch}：{round(rh['time'] / T)} 帧，停在 {base['end']}，死 {base['deaths']} 次，{len(mh) + 1} 间；许改第 {lo}～{hi} 帧；预算 {ZZ.min} 分钟 × {ZZ.threads} 线程",
         flush=True,
     )
-    J = (
-        [
-            j
-            for r in ZZ.rooms.split(',')
-            for j in (
-                [k for k in range(len(mh) + 1) if nm(k) == r]
-                if not re.fullmatch(r'\d+(-\d+)?', r)
-                else range(int(r.split('-')[0]), int(r.split('-')[1]) + 1) if '-' in r else [int(r)]
-            )
-        ]
-        if ZZ.rooms
-        else list(range(len(mh) + 1))
-    )
-    J = [j for j in J if j <= len(mh)]
+    J = pick_rooms(ZZ.rooms, [nm(j) for j in range(len(mh) + 1)]) if ZZ.rooms else list(range(len(mh) + 1))
     span = lambda j: (mh[j - 1][2] + 1 if j else 0, mh[j][0] if j < len(mh) else len(H))
     J = [
         j
@@ -471,6 +501,8 @@ def main():
     room = lambda i: nm(
         max([j for j in range(len(mh) + 1) if (j == 0 or mh[j - 1][2] is not None) and span(j)[0] <= i] or [0])
     )
+    # 261～400 帧的房间以前只搜前 260 帧、从来搜不到出房：写在任务名里，旧的记录就不认了
+    lg = lambda j, n=0: ['--long', '400'] if any(260 < ig(q) <= 400 for q in (j + n, j + 1) if q <= len(mh)) else []
     stages = []
     for k in ZZ.stages.split(','):
         if k == 'win':
@@ -550,7 +582,8 @@ def main():
                                 '300',
                                 '--total',
                                 '1500',
-                            ],
+                            ]
+                            + lg(j),
                             None,
                         )
                         for j in sorted(J, key=lambda j: -worth(j, None))
@@ -582,7 +615,8 @@ def main():
                                 '40000',
                                 '--frm',
                                 str(f),
-                            ],
+                            ]
+                            + lg(j, 1),
                             None,
                         )
                         for j in sorted((j for j in J if j < len(mh)), key=lambda j: -worth(j, None))
@@ -611,6 +645,16 @@ def main():
                     ],
                 )
             )
+        elif k == 'own':
+            stages.append(
+                (
+                    k,
+                    [
+                        ('scan', None, (ch, st, H, j, tol, plan, ns(OWN + c, ZZ.seed)))
+                        for j, c in sorted(chunks(120), key=lambda x: -worth(*x))
+                    ],
+                )
+            )
         elif k == 'seed':
             stages.append(
                 (
@@ -625,7 +669,7 @@ def main():
             )
     PH = lambda d, fp: hashlib.sha256(
         '\n'.join(H).encode()
-        + b''.join(open(os.path.join(d, f), 'rb').read() for f in ('scan.py', 'chain.py', 'ext.py', 'cas.py'))
+        + b''.join(open(os.path.join(d, f), 'rb').read() for f in ('scan.py', 'chain.py', 'ext.py', 'cas.py', 'osh.py'))
         + open(fp, 'rb').read()
     ).hexdigest()[:16]
     ver = PH(HERE, scan.FP)
@@ -736,7 +780,7 @@ def main():
                 if (
                     b0 <= q['a'] - 60
                     or a0 >= e2 + 30
-                    or (not ZZ.all and (m2[j - 1][1] if j else '起点') in SKIP.get(ch, set()))
+                    or (not ZZ.all and (m2[j - 1][1] if j else r0) in SKIP.get(ch, set()))
                 ):
                     continue
                 tt = lambda i: round((t2[min(max(i, 0), len(t2)) - 1] if i > 0 else 0) / T)

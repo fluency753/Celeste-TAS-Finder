@@ -41,6 +41,7 @@ celeste-sim map Celeste/9-Core --side B      # 标准输出一份 JSON
 | `Z` `V` | 蹲着冲 |
 | `G` | 抓 |
 | `T`、`C`、`B`、`P`、`N` | 交互、确认、返回、暂停、日志 |
+| `O`、`Q` | 第二个确认键、快速重开。只有稿子里用到才要认 |
 | `A:x:y` | 左摇杆，右和上为正，-1～1 |
 
 **请求里可以带的**
@@ -62,7 +63,7 @@ celeste-sim map Celeste/9-Core --side B      # 标准输出一份 JSON
 | 键 | 内容 |
 | --- | --- |
 | `ok`、`error` | 成没成，没成的原因 |
-| `stop`、`detail` | 为什么停：`done` 按键放完、`death`、`room`、`cutscene`（`detail` 是剧情名，吃心是 `Celeste.HeartGem`）、`save_quit`、`unsupported` |
+| `stop`、`detail` | 为什么停：`done` 按键放完、`death`、`room`、`cutscene`（`detail` 是剧情名，吃心是 `Celeste.HeartGem`）、`save_quit`、`return_to_map` 返回地图、`complete` 过关、`unsupported` |
 | `room` | 停下时在哪间 |
 | `count` | 请求里写了 `rows` 才有：一共放了几帧 |
 | `frames` | 每帧一行：`[帧号, x, y, 横速, 竖速, 状态, 冲刺数, 着没着地]` |
