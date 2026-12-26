@@ -458,6 +458,17 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         }
     }
     lite::setCP(W);
+    W.evK = 0;
+    if (auto q = get("evt")) {
+        auto v = [&](size_t i) {
+            return i < q->a.size() ? (float)q->a[i].n : 0.f;
+        };
+        W.evK = (int)v(0);
+        W.evA = v(1);
+        W.evB = v(2);
+        W.evC = v(3);
+        W.evD = v(4);
+    }  // 碰到这里就算出房：后面是剧情
     int kyR = 1 << 30;
     W.trK = 0;
     if (auto q = get("trg")) {
@@ -1406,8 +1417,15 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         JV d = jparse(l);
         const JV &p9 = *d.get("player");
         Node q;
-        initWorld(q.s, W);
+        if (F("rootn", 0) != 0)
+            q = n0;
+        else
+            initWorld(q.s, W);
         loadPlayer(q.s, p9);
+        if (auto z = get("lax")) {
+            q.s.laOn = true;
+            q.s.lax = (float)z->n;
+        }
         fixBoost(q.s, W);
         bs9(q.s, bso, true, p9);
         if (auto z = get("wnd")) {
@@ -1505,7 +1523,16 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                 N, s.x + s.rx, s.y + s.ry, s.vx, s.vy, s.st, s.exit, s.dead, r9(0), r9(1), r9(2), r9(3));
         return 3;
     }
-    if (int q9 = H.n.back().s.exit; q9 && exitwin && H.ok) {
+    {
+        float f9 = 0;
+        for (const Node &n : H.n)
+            f9 = std::max({f9, std::fabs(n.s.vx), n.s.wrT > 0 ? std::fabs(n.s.wr) : 0.f});
+        if (f9 > F("fastx", 5000)) {
+            fprintf(stderr, "底稿横速太快：%.0f，跳过\n", f9);
+            return 9;
+        }
+    }  // 撞墙存下的横速也算。模型一像素一像素挪，横速上万的窗口要上千秒
+    if (int q9 = H.n.back().s.exit; q9 && q9 < 5 && exitwin && H.ok) {
         vert = q9 >= 3;
         sg = q9 == 1 || q9 == 4 ? 1.f : -1.f;
     }  // 往哪边出房以底稿在模型里真正出去的方向为准：ax、sg 是按换房前后坐标差猜的，飞快冲出去的房间会猜反，早出房的就一条都收不到
@@ -1999,7 +2026,10 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
              (W.core && s.hot != hz.hot ? 3 : 0);
         return t;
     };
-    int gl = (int)F("gl", lead), tgt = good ? good - 1 : N - gl, want = vert ? (sg < 0 ? 3 : 4) : (sg > 0 ? 1 : 2);
+    int gl = (int)F("gl", lead), tgt = good ? good - 1 : N - gl, tgx = tgt + (W.evK == 11 && H.ok ? 2 : 0),
+        want = H.ok && H.n.back().s.exit == 5 ? 5
+               : vert                         ? (sg < 0 ? 3 : 4)
+                                              : (sg > 0 ? 1 : 2);
     Cfg c;
     c.nodash = F("nodash", 0) != 0;
     c.op.nd = c.nodash;
@@ -2526,11 +2556,13 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             };
         }
     }
+    if (W.evK == 11 && H.ok)
+        W.evE = LSim::evX;  // 底稿自己起飞以后还要飞几帧。晚碰到两帧以内的也接着看：起飞高一点还是划算
     c.prune = [=](const Node &n) {
         const S &s = n.s;
         if (s.exit)
             return s.exit != want;
-        if (s.igt > tgt)
+        if (s.igt > tgx)
             return true;
         const HP &h = hp[at(s)];
         return std::fabs(s.x + s.rx - h.x) > h.bx || std::fabs(s.y + s.ry - h.y) > h.by;
@@ -2698,6 +2730,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         h = mix(h, (uint64_t)s.st | (uint64_t)fr(s.dcd) << 8 | (uint64_t)fr(s.varT) << 16 | (uint64_t)fr(s.datk) << 24 |
                        (uint64_t)fr(s.wrT) << 32 | (uint64_t)(int)std::fabs(s.wr) << 40);
         h = mix(h, fb(s.ddx) << 32 | fb(s.ddy));
+        if (s.exit == 5)
+            h = mix(h, (uint64_t)(uint32_t)s.x << 32 | (uint32_t)s.y);
         std::lock_guard<std::mutex> g(mu[h >> 58]);
         if (!seen[h >> 58].insert(h).second) {
             dup++;
@@ -2804,6 +2838,8 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         return (z.tv_sec + z.tv_nsec * 1e-9) / nt;
     }; /* 只算真正在跑的时间：进程用掉的 CPU 时间除以线程数，被暂停或排不上核的时候不走 */
     double t0 = el();
+    const uint64_t st0 = LSim::nst,
+                   stL = (uint64_t)F("steps", 0); /* steps：最多走多少步，和机器忙不忙无关 */
     size_t lastn = 0, mxn = 0;
     float budget = F("sec", 1e9);
     int stopT = 0;
@@ -3082,7 +3118,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                 }
                 v.clear();
             }
-        if (q > budget)
+        if (q > budget || (stL && LSim::nst - st0 > stL))
             f.clear();
     };
     // 多个起点：上一间早出房的各种进房状态，一起往前推（igt 从 -早几帧 起，和人类的表对齐）
@@ -3101,7 +3137,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
         }
     } else
         roots.push_back(n0);
-    c.T = tgt + maxL;
+    c.T = tgx + maxL;
     Result R;
     run(R, W, roots, c);
     std::vector<std::pair<double, size_t>> o;
@@ -3192,7 +3228,17 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
             put(o[sd % o.size()]);
         }
         o = r;
-    }
+    } else if (W.evK) {
+        std::map<int, std::vector<std::pair<double, size_t>>, std::greater<int>> K;
+        for (auto &z : o)
+            K[N - R.s(R.goals[z.second]).igt].push_back(z);
+        std::vector<std::pair<double, size_t>> r;
+        for (size_t i = 0; r.size() < o.size(); i++)
+            for (auto &g : K)
+                if (i < g.second.size())
+                    r.push_back(g.second[i]);
+        o = r;
+    }  // 碰到剧情的：各种“早几帧”轮着来
     const int a9 = a + (get("roots") ? 0 : H.fz);
     auto outK = [&](int root, const std::vector<Act> &p) {
         Keys q = toKeys(W, roots[root], p, a9 ? kmask(k[a9 - 1]) : 0);
@@ -3235,7 +3281,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
     }
     printf(
         "{\"w\":%d,\"how\":\"%s\",\"good\":%d,\"merge\":%zu,\"moff\":%.3f,\"goals\":%zu,\"dup\":%ld,\"best\":%.4f,"
-        "\"layers\":%d,\"maxw\":%zu,\"full\":%s,\"sec\":%.1f,\"leads\":{",
+        "\"layers\":%d,\"maxw\":%zu,\"full\":%s,\"sec\":%.1f,\"steps\":%llu,\"leads\":{",
         wi, (how + (part.empty() ? "" : "；" + part)).c_str(), good, mg.size(), mg.empty() ? -1. : (double)mg[0].o,
         o.size(), dup.load(),
         [&] {
@@ -3244,7 +3290,7 @@ static int window(const JV &J, const JV &Jw, World W, const Keys &k, FILE *f, in
                 b = std::min(b, gap(R.s(R.goals[z.second])));
             return b;
         }(),
-        stopT, mxn, mxn >= (size_t)c.width ? "true" : "false", (el() - t0));
+        stopT, mxn, mxn >= (size_t)c.width ? "true" : "false", (el() - t0), (unsigned long long)(LSim::nst - st0));
     bool c1 = false;
     for (auto &z : cnt) {
         printf("%s\"%d\":%d", c1 ? "," : "", z.first, z.second);

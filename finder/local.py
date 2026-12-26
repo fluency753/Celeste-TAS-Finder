@@ -17,8 +17,13 @@ def local_gain(st, ch, S0, H, fr, i, end, tol, tmp):
     k = (ch, i)
     if k not in _hc:
         _hc[k] = {a: b for a, b in state_at(S0, H, i)['clock'].items() if a in ('TimeActive', 'RawTimeActive')}
-    with Sim(ckpt(st, fr, f'{tmp}/lg.json')) as s:
-        y = s.ask(dict(req(H[i + 1 :], ch, rows='last', death_cause=True), set_clock=_hc[k], stop_on_death=not tol))
+    try:
+        with Sim(ckpt(st, fr, f'{tmp}/lg.json')) as s:
+            y = s.ask(dict(req(H[i + 1 :], ch, rows='last', death_cause=True), set_clock=_hc[k], stop_on_death=not tol))
+    except RuntimeError as x:
+        if '起点读不进去' in str(x):
+            return False
+        raise
     q = judge(y, end)
     return q['ok'] or (tol and [y.get('stop'), y.get('detail')] == end)
 

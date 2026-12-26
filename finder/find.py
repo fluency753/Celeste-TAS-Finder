@@ -29,7 +29,7 @@ def cli():
     p.add_argument('--out', required=True)
     p.add_argument('--all', action='store_true')
     p.add_argument('--seed', type=int, default=0)
-    p.add_argument('--stages', default='win,reset,chain,cross,fine,wide,near,seed')
+    p.add_argument('--stages', default='win,reset,chain,cut,cross,fine,wide,near,seed')
     p.add_argument('--no-gate', action='store_true')
     p.add_argument('--no-climb', action='store_true')
     p.add_argument('--id', default='')
@@ -93,6 +93,9 @@ NEAR = [
     '--x',
     'cx=.5,cy=.5,cvx=2.5,cvy=3.75,mc=3,mv=20,mcs=.8,W2=100000,tw=35',
 ]  # 离底稿近的短窗：每 10 帧开一个，看 160 帧，只离底稿十来像素。头 35 帧多留、名额按大格子平分，先吃亏几十帧再赚回来的走法才不会被挤掉
+NEAR2 = ['200000' if q == '400000' else q for q in NEAR[:-1]] + [
+    NEAR[-1].replace(',W2=100000,tw=35', '') + (',off=' + os.environ['NEAR2OFF'] if os.environ.get('NEAR2OFF') else '')
+]  # 近搜第二遍：从头到尾每层 20 万。起点再错开几帧用环境变量 NEAR2OFF，量过没多找到
 WIDE = [
     '--stride',
     '60',
@@ -139,8 +142,10 @@ def init():
 def job(a):  # 一间房（scan）或几间连搜（chain）
     kind, args, extra = a
     t = runsec()
-    if kind == 'chain':
-        r = subprocess.run(['python3', os.path.join(HERE, 'chain.py')] + args, capture_output=True, text=True, cwd=ROOT)
+    if kind in ('chain', 'cut'):
+        r = subprocess.run(
+            ['python3', os.path.join(HERE, kind + '.py')] + args, capture_output=True, text=True, cwd=ROOT
+        )
         return a, r.returncode, runsec() - t, (r.stdout or '')[-300:]
     j, o, sec = scan.scan_room(extra)
     rest()
@@ -149,7 +154,13 @@ def job(a):  # 一间房（scan）或几间连搜（chain）
         a,
         0 if s and not gone(o) else 7,
         runsec() - t,
-        f"窗口{s['win']} 不合{s['err']} 做成{[h[0] for h in s['hits']]}" if s else str([w.get('bad') for w in o])[:200],
+        (
+            f"窗口{s['win']} 不合{s['err']} "
+            + (f"底稿横速太快跳过{s['太快']} " if s.get('太快') else '')
+            + f"做成{[h[0] for h in s['hits']]}"
+            if s
+            else str([w.get('bad') for w in o])[:200]
+        ),
     )
 
 
@@ -615,6 +626,23 @@ def main():
                     ],
                 )
             )
+        elif k == 'cut':  # 早碰到剧情触发也算（cut.py 开头有说明）
+            import touch
+
+            stages.append(
+                (
+                    k,
+                    [
+                        (
+                            'cut',
+                            [ch, str(t['n']), '--plan', plan, '--tag', f"k{t['n']}", '--lo', str(lo), '--hi', str(hi)],
+                            None,
+                        )
+                        for t in touch.touches(ch, st, H, rh, mh)
+                        if t['cond'] and t['j'] in J and lo < t['i'] < hi
+                    ],
+                )
+            )
         elif (
             k == 'cross'
         ):  # 跨房窗口：从出房前 260、150、70 帧起搜，搜到下一间并回来（长房靠出房那一段，光从进房起搜够不着）
@@ -669,6 +697,16 @@ def main():
                     ],
                 )
             )
+        elif k == 'near2':
+            stages.append(
+                (
+                    k,
+                    [
+                        ('scan', None, (ch, st, H, j, tol, plan, ns(NEAR2 + c, ZZ.seed)))
+                        for j, c in sorted(chunks(60), key=lambda x: -worth(*x))
+                    ],
+                )
+            )  # 近搜第二遍：换个宽度分法
         elif k == 'wide':
             stages.append(
                 (
@@ -703,7 +741,10 @@ def main():
             )
     PH = lambda d, fp: hashlib.sha256(
         '\n'.join(H).encode()
-        + b''.join(open(os.path.join(d, f), 'rb').read() for f in ('scan.py', 'chain.py', 'ext.py', 'cas.py', 'osh.py'))
+        + b''.join(
+            open(os.path.join(d, f), 'rb').read()
+            for f in ('scan.py', 'chain.py', 'ext.py', 'cas.py', 'osh.py', 'cut.py', 'touch.py', 'joint.py')
+        )
         + open(fp, 'rb').read()
     ).hexdigest()[:16]
     ver = PH(HERE, scan.FP)
@@ -722,6 +763,8 @@ def main():
     at9 = lambda g: bisect.bisect_left(Tm, g * T)  # 推摇杆、按暂停的那几帧
 
     def touched(a):  # 这个任务的走法会不会经过摇杆、暂停那几帧
+        if a[0] == 'cut':
+            return True  # 跳过剧情要按暂停
         if a[0] == 'chain':
             j0, j1 = (int(x) for x in (a[1][1].split('-') + a[1][1].split('-'))[:2])
             f = int(a[1][a[1].index('--frm') + 1]) if '--frm' in a[1] else 0
@@ -742,7 +785,7 @@ def main():
         )
 
     def key(k, a):  # 一个任务的名字：第几步、哪间、哪一截、种子和格子
-        if a[0] == 'chain':
+        if a[0] in ('chain', 'cut'):
             return k + ' ' + ' '.join(x for x in a[1] if not str(x).endswith('.json'))
         n9 = a[2][6]
         b9 = os.path.basename(n9.plan)
@@ -784,11 +827,15 @@ def main():
     G0.update(json.load(open(f'{ODIR}/work/G0.json')) if old9 and os.path.exists(f'{ODIR}/work/G0.json') else {})
     TOPS = []
     ms = Sim(st)
+    GP = {}
+    RG = {}
+    FOUND = set()  # GP：每份新底稿 → 还没做完的任务、下一个种子的任务；FOUND：从哪几份底稿出发又找到更快的
 
     def climb():  # 刚搜出整章省帧的：拿改好的稿子当新底稿，在这一处附近接着磨
         for f in sorted(set(glob.glob(f'{ODIR}/work/hits/*.json')) - old):
             old.add(f)
             try:
+                FOUND.add(json.load(open(f)).get('plan'))
                 q = piece(f, H, plan, G0)
             except Exception:
                 continue
@@ -805,6 +852,7 @@ def main():
             pl = f"{ODIR}/work/底稿{len(TOPS)}_{q['g']}_{hashlib.sha1(chr(10).join(F).encode()).hexdigest()[:8]}.json"
             json.dump(dict(input_format='celeste_ai', inputs=pack(F)), open(pl, 'w'))
             G0[pl] = q['g']
+            RG[pl] = (q['a'], q['b'])
             json.dump({k: v for k, v in G0.items() if k != plan}, open(f'{ODIR}/work/G0.json', 'w'), ensure_ascii=False)
             m2, t2 = rooms(y), y['times']
             e2 = q['a'] + len(q['w'])
@@ -820,7 +868,9 @@ def main():
                 tt = lambda i: round((t2[min(max(i, 0), len(t2)) - 1] if i > 0 else 0) / T)
                 g0, g1 = max(tt(a0), tt(q['a']) - 300), min(tt(b0), tt(e2) + 30)
                 for g in range(g0, g1 + 1, 120):
-                    for sd9 in CLSEED:
+                    for n9, sd9 in enumerate(CLSEED):
+                        if n9 and g >= tt(q['a']):
+                            continue  # 从改动里面、后面开始的窗口，几个种子找到的一样，只磨第一个
                         x9 = (
                             'scan',
                             None,
@@ -835,8 +885,28 @@ def main():
                             ),
                         )
                         if not did(key('climb', x9), x9):
-                            QC.append(('climb', x9))
+                            GP.setdefault(pl, {}).setdefault(n9, []).append(('climb', x9))
             print(f"[{round(runsec() - TBEG)}s] {room(q['a'])} 比原稿快 {q['g']} 帧，换成新底稿接着磨", flush=True)
+        if Q or any(k == 'win' for k, _ in run.values()):
+            return  # 头一遍还没搜完，好几份底稿还没比出高下
+        for (
+            pl,
+            g,
+        ) in (
+            GP.items()
+        ):  # 每份新底稿先磨第一个种子；做完了、从它出发又没找到更快的，再磨下一个。同一处已经有更快的底稿了，慢的那份就不磨了
+            if '在做' not in g and any(
+                G0[p2] > G0[pl] and a2 < RG[pl][1] and RG[pl][0] < b2 for p2, (a2, b2) in RG.items()
+            ):
+                g.clear()
+                continue
+            if any(id(x) in {id(z) for z in g.get('在做', [])} for x in [*QC, *run.values()]):
+                continue
+            n9 = min((n for n in g if n != '在做'), default=None)
+            if n9 is None or n9 > 0 and pl in FOUND:
+                continue
+            g['在做'] = g.pop(n9)
+            QC.extend(g['在做'])
 
     def take():  # 先把每个窗口都搜一遍，再“接着磨”和别的搜法轮着来
         turn[0] ^= 1
@@ -863,7 +933,7 @@ def main():
             else:
                 done['没做成'] += 1
             cpu[0] += sec
-            w = a[1][1] if a[0] == 'chain' else f'{a[2][3]} {nm(a[2][3])}'
+            w = a[1][1] if a[0] in ('chain', 'cut') else f'{a[2][3]} {nm(a[2][3])}'
             print(
                 f'[{round(runsec() - TBEG)}s] {k} {w} {txt.strip().splitlines()[-1][:160] if txt.strip() else ""} | {sec:.0f}s',
                 file=log,

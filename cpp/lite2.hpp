@@ -310,6 +310,10 @@ struct World {
         int h = -1;
         bool pre = false;
     };  // ex、ey：这一帧动了多少；pre：比人物先更新，这一行已经是下一帧的样子
+    int evK = 0;
+    float evA = 0, evB = 0, evC = 0, evD = 0;
+    int evE =
+        0;  // 碰到就开始剧情的地方：1 范围（左、上、宽、高） 2 人的横坐标大于 A 3 离 A 不到 B 4 纵坐标不大于 A 5 离（A，B）不超过 C 6 站在地上 7 范围，按受伤框算 8 冲着碰到水晶之心 9 站在能对话的范围里（下一帧按对话） 10 碰到巴德琳弹射（这一间里已经碰过 A 次） 11 碰到最后一次弹射、飞上山顶：碰到的帧要和起飞高低合起来算（B 弹射的 y，C 飞到哪条线算完），evE 底稿起飞以后还要飞几帧
     int trK = 0, trR = 0, trB = -1, trD = 91;
     bool trKey = false;
     float trX = 0, trY = 0, trQx = 0, trQy = 0;
@@ -675,6 +679,9 @@ struct World {
         bt = my;
         br = mx + mw;
         bb = my + mh;
+        if (auto q = me->get("disableDownTransition"))
+            if (q->t == JV::BOOL ? q->b : q->n != 0)
+                exitD = false; /* 地图写着不许往下换房（Level.EnforceBounds） */
         for (auto &r : d["rooms"].a)
             if (&r != me)
                 rms.push_back({(float)num(r, "x", 0), (float)num(r, "y", 0), (float)num(r, "width", 0),
@@ -1239,7 +1246,7 @@ struct S {
     float clx = 0, cly = 0, llx = 0, lly = 0, lT = 0, jb = 0, xb = 0, zb = 0;
     int8_t freeze = 0;
     bool dead = 0;
-    int8_t exit = 0;  // exit 1R 2L 3U 4D
+    int8_t exit = 0;  // exit 1R 2L 3U 4D 5碰到剧情
     // 拿着的东西
     bool hold = 0;
     float pkT = 0, minHold = 0, osx = 0, osy = 0, ovar = 0;
@@ -4974,11 +4981,13 @@ struct LSim {
                 }
             }
             if (!W.bbT.empty() && s.st != DUM) {
-                auto &b = W.bbT[std::min<size_t>(std::max(0, brow(s) - 1 + s.bsP), W.bbT.size() - 1)];
+                auto &b = W.bbT[std::min<size_t>(hRow(s), W.bbT.size() - 1)];
                 if (b.on) {
                     float nx = std::max(hx, std::min(b.x, hx + hw)), ny = std::max(ht, std::min(b.y, ht + hh)),
                           ex = b.x - nx, ey = b.y - ny;
                     if (ex * ex + ey * ey < 256.f) {
+                        if (W.evK == 11)
+                            flyUp(s);
                         const bool nw = s.st == DASH || s.st == BOOST || s.st == CLIMB;
                         setState(s, DUM);
                         s.lax = b.x;
@@ -4991,7 +5000,7 @@ struct LSim {
                 }
             }
             if (!W.bossT.empty() && s.st != ATTRACT) {
-                auto &b = W.bossT[std::min<size_t>(std::max(0, brow(s) - 1 + s.bsP), W.bossT.size() - 1)];
+                auto &b = W.bossT[std::min<size_t>(hRow(s), W.bossT.size() - 1)];
                 if (b.on) {
                     float cx = b.x, cy = b.y - 6, nx = std::max(hx, std::min(cx, hx + hw)),
                           ny = std::max(ht, std::min(cy, ht + hh)), ex = cx - nx, ey = cy - ny;
@@ -5174,10 +5183,16 @@ struct LSim {
     }
     int brow(const S &s) const { return s.igt - s.t0 + W.bsOff; }
     // 首领（FinalBoss.MoveSequence、Update 里撞碎出口的砖）：排在人物后面。吸过去 0.15 秒以上并且到位了就弹开，冻结 0.1 秒，之后是慢动作
+    // 上一间早出来几帧的（t0 = -早几帧），进来以后比人类多走几帧才碰到，还是比人类早：等到人类碰到的那一刻才算没碰到。没碰到之前首领一直停在原处，表只查到人类碰到的前一行
+    int hRow(const S &s) const {
+        const int r = std::max(0, brow(s) - 1 + s.bsP);
+        return s.bhk < (int)W.bhit.size() ? std::min(r, std::max(0, W.bhit[s.bhk].t - 1)) : r;
+    }
     void bossUpd(S &s) const {
         int lt = brow(s);
         const World::BH *h = s.bhk > 0 && s.bhk <= (int)W.bhit.size() ? &W.bhit[s.bhk - 1] : nullptr;
-        if (s.bhk < (int)W.bhit.size() && s.st != ATTRACT && s.st != DUM && lt + s.bsP >= W.bhit[s.bhk].t) {
+        if (s.bhk < (int)W.bhit.size() && s.st != ATTRACT && s.st != DUM &&
+            lt + s.bsP >= W.bhit[s.bhk].t + std::max(0, -s.t0) + (W.evK == 11 ? 3 : 0)) {
             die(s);
             return;
         }  // 人类这一帧碰到首领（巴德琳弹射）了，自己没碰到：表里首领照样飞走，后面全是假的，也合并不回去，早剪掉
@@ -8155,7 +8170,61 @@ struct LSim {
             DT = q >= 0 && q < (int)W.dts.size() ? W.dts[q] : 0.0166667f;
         }
     }  // 有慢动作的房间：这个状态下一帧有多长
+    bool evHit(const S &s) const {
+        const World &w = W;
+        const bool st9 = s.st == STAR;
+        switch (w.evK) {
+        case 10:
+        case 11:
+            return s.bhk > (int)w.evA;
+        case 1: {
+            const int h = st9 ? 8 : ph(s);
+            return hit(s.x - 4, st9 ? s.y - 10 : s.y - h, 8, h, w.evA, w.evB, w.evC, w.evD);
+        }
+        case 2:
+            return s.x > w.evA;
+        case 3:
+            return std::fabs(s.x - w.evA) < w.evB;
+        case 4:
+            return s.y <= w.evA;
+        case 5: {
+            const float dx = s.x - w.evA, dy = s.y - w.evB;
+            return dx * dx + dy * dy <= w.evC * w.evC;
+        }
+        case 6:
+            return onGr(s, s.x, s.y);
+        case 7: {
+            const int t = st9 ? 9 : ph(s), w9 = st9 ? 6 : 8, h = st9 ? 6 : s.duck ? 4 : 9;
+            return hit(s.x - w9 / 2, s.y - t, w9, h, w.evA, w.evB, w.evC, w.evD);
+        }
+        case 8:
+            return s.hgt;
+        case 9: {
+            const int h = ph(s);
+            return s.st == NORMAL && s.y < w.evB + w.evD + 4 &&
+                   hit(s.x - 4, s.y - h, 8, h, w.evA, w.evB, w.evC, w.evD) && onGr(s, s.x, s.y);
+        }
+        }
+        return false;
+    }
+    static inline uint64_t nst = 0;  // 一共走了多少步
+    // 飞上山顶那次弹射：起飞高度 = to − (to − 碰到时的整数 y)/12 − 跳势多升 + 5，to = 弹射 y − 3；跳势多升 = max(0, varT − 0.2 + 0.00833)·|varS|，要一直按着跳。之后每帧升 4 像素，升到线为止（在真模拟器里量出来的）
+    static inline thread_local int evX = 0;
+    void flyUp(const S &s) const {
+        const float to = W.evB - 3, bon = s.varS < 0 ? std::max(0.f, s.varT - 0.2f + 0.00833f) * -s.varS : 0.f,
+                    yl = to - (to - (float)s.y) / 12 - bon + 5;
+        evX = (int)std::ceil((yl - W.evC) / 4 - 1e-4f);
+    }
     void step(S &s, const In &in0) const {
+        nst++;
+        step0(s, in0);
+        if (W.evK && !s.dead && !s.exit && s.igt > s.t0 && evHit(s)) {
+            s.exit = 5;
+            if (W.evK == 11 && W.evE > 0)
+                s.igt += evX - W.evE;
+        }
+    }  // 11：把起飞高低折成帧，早碰到、起飞低的和晚碰到、起飞高的放在一起比
+    void step0(S &s, const In &in0) const {
         cur = in0;
         setDT(s);  // 这一帧多长要先定：按键缓冲也按它减
         s.jb = in0.jp ? 0.08f : in0.jc ? s.jb - DT : 0;

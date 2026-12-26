@@ -122,7 +122,14 @@ class Sim:
             _end(self.p)
             self.p = _spawn()
             self.busy = False
-            self._ask({'state': self.st})  # 留着的坏了，或者起点读不进去：换个新的再读，免得拿上一个起点去回答
+            r = self._ask({'state': self.st})
+            ok = r.get('ok')  # 留着的坏了，或者起点读不进去：换个新的再读，免得拿上一个起点去回答
+        if not ok:
+            _end(self.p)
+            self.p = None
+            raise RuntimeError(
+                f"起点读不进去 {self.st}：{str(r.get('error'))[:200]}"
+            )  # 新开的也读不进去：以前照样往下走，算出来的全是错的
 
     def _ask(self, q):
         B = q.get('batch')

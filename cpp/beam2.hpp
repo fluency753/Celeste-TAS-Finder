@@ -994,7 +994,7 @@ struct Cfg {
     std::function<void(const Node &, uint64_t *, float *)>
         both;  // 两套（三套）格子和分数一次算完，给了就不再逐个调上面那几个
     std::function<void(uint32_t, const Node &)>
-        see;             // 新一层每走出来一个就给一次（第几名、状态），比整层排完再从头看一遍省内存来回
+        see;  // 新一层每走出来一个就给一次（第几名、状态），比整层排完再从头看一遍省内存来回
     int w2 = 0, tw = 0;  // tw > 0：第 tw 帧起每层只留 w2 个
     int width = 200000, per = 4, T = 100, lanes = 22, maxGoals = 2000000;
     Opt op;

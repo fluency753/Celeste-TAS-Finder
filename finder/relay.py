@@ -18,7 +18,7 @@ class Relay:
             s.rh = s0.ask(dict(req(H, ch), stop_on_death=not tol))
         s.mh = rooms(s.rh)
         s.Tm, s.F = s.rh['times'], [v if len(v) > 7 else v + [None] * (8 - len(v)) for v in s.rh['frames']]
-        s.o = dict(ch=ch, k=k, igt=s.mh[k][3], levels=[], hits=[])
+        s.o = dict(ch=ch, k=k, igt=s.mh[k][3] if k < len(s.mh) else 0, levels=[], hits=[])
         s.sw = None
         s.first = json.load(open(st)).get('level', {}).get('room') if k == 0 else None
 

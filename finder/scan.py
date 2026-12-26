@@ -9,9 +9,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from clk import runsec
 from push import *
 from local import *
-import ext
+import ext, touch
+from joint import joins
 
 FALSE0 = {'2A', '5Ba', '5Bb', '7Ba', '7A'}  # 这几段起点前垫过等待帧，第一间的“省帧”是假的
+JN = int(os.environ.get('JOINT', '400'))  # 一个任务里最多再试几条“换接法”（joint.py），0 是不试
+FASTX = float(os.environ.get('FASTX', '5000'))  # 底稿横速超过这么多的窗口不搜：模型一像素一像素挪，一个窗口要上千秒
 SKIP = {}  # 平时不搜的房间，写成 {章: {房间}}
 
 
@@ -37,6 +40,10 @@ def scan_room(a):
                 ih = next(
                     (v[0] - F[0][0] for v in rh.get('events') or [] if v[1] == 'heart' and v[0] - F[0][0] > e + 10), ih
                 )  # 最后一间：碰到水晶之心就算到头，后面是过场
+            ev = getattr(z, 'evt', None)  # cut.py 用：搜到“碰到剧情”为止，碰到就算出房
+            if ev:
+                ih = ev['i']
+                last = False
             maxd = max([f[6] for f in F[e : ih + 1] if f[6] is not None] + ([d0st(st)] if not e else []) or [1])
             nz = (
                 lambda i, st='Normal': 0 < i < len(Tm) - 1 and Tm[i] > Tm[i - 1] and Tm[i + 1] > Tm[i] and F[i][5] == st
@@ -52,17 +59,21 @@ def scan_room(a):
                 )
                 or (None not in (F[i][1], F[i - 1][1]) and abs(F[i][1] - F[i - 1][1]) + abs(F[i][2] - F[i - 1][2]) > 40)
             }  # 剧情刚完、人被挪走：前面的窗口过不来，马上另开一个
+            off = next(
+                (int(float(q[4:])) for q in (z.x or '').split(',') if q[:4] == 'off='), 0
+            )  # off：起点错开这么多帧，和头一遍的格子岔开（近搜第二遍用）
             while True:
                 s0 = starts[-1]
                 nx = None
                 sb = False
+                sd9 = off if off and len(starts) == 1 else z.stride
                 for i in range(s0, ih - 12):
                     sb |= i in brk
                     d = (Tm[i] - (Tm[s0 - 1] if s0 else 0)) / T
                     if (
                         nz(i)
-                        and (d >= z.stride or sb)
-                        or d >= z.stride + 30
+                        and (d >= sd9 or sb)
+                        or d >= sd9 + 30
                         and F[i][5] in ('Climb', 'StarFly', 'Swim', 'Launch', 'RedDash', 'Dash')
                         and nz(i, F[i][5])
                     ):
@@ -71,6 +82,8 @@ def scan_room(a):
                 if nx is None:
                     break
                 starts.append(nx)
+            if off:
+                starts = starts[1:]
             HOR = {}
             if z.resets:  # 只从“归零点”开窗：进房、被首领弹开、进泡泡；一直搜到下一个归零点
                 rs = [
@@ -126,6 +139,7 @@ def scan_room(a):
             ge = Tm[e - 1] if e else 0
             WN = []
             info = {}
+            fast9 = []
             for a in starts:
                 if not PL.get(a):
                     continue
@@ -142,11 +156,14 @@ def scan_room(a):
                     while q + 1 <= ih and Tm[q + 1] <= b0 + t * T + 5:
                         q += 1
                     idx.append(q)
+                if max(abs(float(F[i][3] or 0)) for i in idx) > FASTX:
+                    fast9.append(round(b0 / T))
+                    continue
                 hx = F[ih]
                 dx = dy = 0
                 if ex:
-                    fe = F[mh[j][2]] if j < len(mh) and mh[j][2] else hx
-                    dx, dy = fe[1] - hx[1], fe[2] - hx[2]
+                    fe = hx if ev else F[mh[j][2]] if j < len(mh) and mh[j][2] else hx
+                    dx, dy = (fe[1] or 0) - (hx[1] or 0), (fe[2] or 0) - (hx[2] or 0)
                 ax, sg = ('x', 1 if dx >= 0 else -1) if abs(dx) >= abs(dy) else ('y', 1 if dy > 0 else -1)
                 rw = [[float(v or 0) for v in F[i][1:5]] for i in idx]
                 rw[0] = (
@@ -155,7 +172,10 @@ def scan_room(a):
                     else [float(PL[a]['Position'][k] + PL[a]['movementCounter'][k]) for k in (0, 1)]
                     + [float(v) for v in PL[a]['Speed']]
                 )
-                en = F[mh[j][2]] if ex and j < len(mh) and mh[j][2] else hx
+                en = F[mh[j][2]] if ex and not ev and j < len(mh) and mh[j][2] else hx
+                if ev and ex and hx[1] is None:
+                    rw.pop()
+                    en = F[ih - 1]  # 碰到的那一帧人物已经不在了：不对这一帧，按前一帧排名次
                 WN.append(
                     dict(
                         a=a,
@@ -172,6 +192,7 @@ def scan_room(a):
                         exitwin=ex,
                         taus=list(range(6, N + 1)),
                         pa=PL[a],
+                        **(dict(evt=ev['cond']) if ev else {}),
                     )
                 )
                 e2 = E2[a] if PL.get(E2[a]) else e
@@ -227,6 +248,7 @@ def scan_room(a):
                 **({'the': X['theo'][max(0, e - 1)]} if X.get('theo', {}).get(max(0, e - 1)) else {}),
                 **({'wne': ext.wnd(X, max(0, e - 1))} if ext.wnd(X, max(0, e - 1)) else {}),
             )
+            ev and J.update(n_out=ev.get('n', 600), gl=ev.get('gl', 1))
             J.update({k: float(v) for k, v in (q.split('=') for q in (z.x or '').split(',') if q)})
             if os.environ.get('TRACE'):  # 追踪一条已知解在束里的去向
                 th = json.load(open(os.environ['TRACE']))
@@ -244,6 +266,7 @@ def scan_room(a):
                 json.dump({str(k9): v9 for k9, v9 in info.items()}, open(f'{dj}/info.json', 'w'))
                 SR.close()
                 return j, out, 0
+            J['fastx'] = FASTX
             json.dump(J, open(f'{tmp}/j.json', 'w'))
             rest()
             r = subprocess.run([FP, f'{tmp}/j.json', f'{tmp}/o.jsonl'], capture_output=True, text=True, cwd=ROOT)
@@ -279,7 +302,9 @@ def scan_room(a):
             for q in Q:
                 a, N, ex, idx, ig = info[q['w']]
                 w = dict(ch=ch, j=j, room=name, a=a, igt=ig, N=N, ex=ex)
-                w.update({k2: q[k2] for k2 in ('err', 'good', 'merge', 'moff', 'goals', 'best', 'sec') if k2 in q})
+                w.update(
+                    {k2: q[k2] for k2 in ('err', 'good', 'merge', 'moff', 'goals', 'best', 'sec', 'steps') if k2 in q}
+                )
                 out.append(w)
             tm = round(runsec() - t0, 1)
             C = []
@@ -296,49 +321,115 @@ def scan_room(a):
                 seen.add(key)
                 C.append((c.get('off', c.get('gap', 0) + 0.25 * c.get('oth', 0)), c, i, f, a))
             C.sort(key=lambda v: v[0])
+            if ev:
+                k9 = collections.Counter()
+                C = [
+                    v
+                    for _, _, v in sorted(
+                        ((k9.update([v[1]['lead']]) or k9[v[1]['lead']], -v[1]['lead'], v) for v in C),
+                        key=lambda q: q[:2],
+                    )
+                ]  # 各种“早几帧”轮着来，别只挑最像底稿的
             L = []
-            res = dict(ch=ch, j=j, room=name, sum=1, win=len(WN), err=len(er), errs=er[:3], cand=len(C), fp=tm)
+            res = dict(
+                ch=ch,
+                j=j,
+                room=name,
+                sum=1,
+                **(
+                    {'太快': len(fast9) + sum(q.get('err') == 9 for q in Q)}
+                    if fast9 or any(q.get('err') == 9 for q in Q)
+                    else {}
+                ),
+                win=len(WN),
+                err=len(er),
+                errs=er[:3],
+                cand=len(C),
+                fp=tm,
+            )
             for o, c, i, f, a in C[: z.top]:
                 cut = next(
-                    (x for x in cuts if x > i + 3 and x < len(Tm) and (('tau' in c) or x > (mh[j][2] or 0) + 3)),
+                    (x for x in cuts if x > i + 3 and x < len(Tm) and (('tau' in c) or ev or x > (mh[j][2] or 0) + 3)),
                     min(len(H), len(Tm)) - 1,
                 )
                 L.append((o, c, i, cut, f, a))
             alive = []
             seen = set()
-            for i0 in range(0, len(L), 60):
-                part = L[i0 : i0 + 60]
-                RR = SR.ask(
-                    {
-                        'batch': [
-                            dict(req(f + H[i + 1 : cut + 1], ch, stop_on_death=True, rows='last'), digest=True)
-                            for o, c, i, cut, f, a in part
-                        ]
-                    }
-                )['results']
-                for (o, c, i, cut, f, a), x in zip(part, RR):
-                    ld = round((Tm[cut] - ge - (x.get('time') or 0)) / T)
-                    if (
-                        x.get('stop') in ('death', 'error')
-                        or x.get('ok') is False
-                        or any(v[1] == 'death' for v in x.get('events') or [])
-                    ):
-                        continue
-                    if x.get('stop') != 'done' and [x.get('stop'), x.get('detail')] != end:
-                        continue
-                    key = (x.get('digest'), ld)
-                    if ld < 1 or key in seen:
-                        continue
-                    p9 = (x.get('frames') or [[]])[-1]
-                    h9 = F[cut] if cut < len(F) else []
-                    far = (
-                        len(p9) > 2
-                        and len(h9) > 2
-                        and None not in (p9[1], p9[2], h9[1], h9[2])
-                        and abs(p9[1] - h9[1]) + abs(p9[2] - h9[2]) > 6
-                    )  # 过了下一间开头却不在人类那个位置：多半被门、剧情拦过，排到最后再试
-                    seen.add(key)
-                    alive.append((ld, o + (9 if far else 0), c, i, cut, f, a))
+            tl = lambda c, i, e9=None, f=None: (
+                touch.after(H, ev, e9, f) if ev and 'exit' in c else H[i + 1 : e9 + 1 if e9 is not None else None]
+            )
+
+            def first(L, ok):  # 先只放到再下一间开头：不死、还早的才放到章末。ok：哪几条过得去
+                for i0 in range(0, len(L), 60):
+                    part = L[i0 : i0 + 60]
+                    RR = SR.ask(
+                        {
+                            'batch': [
+                                dict(req(f + tl(c, i, cut, f), ch, stop_on_death=True, rows='last'), digest=True)
+                                for o, c, i, cut, f, a in part
+                            ]
+                        }
+                    )['results']
+                    for (o, c, i, cut, f, a), x in zip(part, RR):
+                        ld = round((Tm[cut] - ge - (x.get('time') or 0)) / T)
+                        if ev and 'exit' in c and not touch.passed(ev, x):
+                            continue
+                        if (
+                            x.get('stop') in ('death', 'error')
+                            or x.get('ok') is False
+                            or any(v[1] == 'death' for v in x.get('events') or [])
+                        ):
+                            continue
+                        if x.get('stop') != 'done' and [x.get('stop'), x.get('detail')] != end:
+                            continue
+                        key = (x.get('digest'), ld)
+                        if ld < 1:
+                            continue
+                        ok.add((i, len(f), c['w'], id(c)))
+                        if key in seen:
+                            continue
+                        p9 = (x.get('frames') or [[]])[-1]
+                        h9 = F[cut] if cut < len(F) else []
+                        far = (
+                            len(p9) > 2
+                            and len(h9) > 2
+                            and None not in (p9[1], p9[2], h9[1], h9[2])
+                            and abs(p9[1] - h9[1]) + abs(p9[2] - h9[2]) > 6
+                        )  # 过了下一间开头却不在人类那个位置：多半被门、剧情拦过，排到最后再试
+                        seen.add(key)
+                        alive.append((ld, o + (9 if far else 0), c, i, cut, f, a))
+
+            ok = set()
+            first(L, ok)
+            L2 = []
+            for o, c, i, cut, f, a in L:  # 直接接回去不行、接口上按键又对不上的，换几种接法再试（joint.py）
+                if len(L2) >= JN:
+                    break
+                if (i, len(f), c['w'], id(c)) in ok or ev and 'exit' in c:
+                    continue
+                for nm, f2, i2 in joins(f, H, i):
+                    if i2 + 3 < len(Tm):
+                        L2.append(
+                            (
+                                o,
+                                dict(c, 接=nm),
+                                i2,
+                                next(
+                                    (
+                                        x
+                                        for x in cuts
+                                        if x > i2 + 3 and x < len(Tm) and (('tau' in c) or x > (mh[j][2] or 0) + 3)
+                                    ),
+                                    min(len(H), len(Tm)) - 1,
+                                ),
+                                f2,
+                                a,
+                            )
+                        )
+            n9 = len(alive)
+            t9 = runsec()
+            L2 and first(L2, ok)
+            res.update(换接法=[len(L2), len(alive) - n9, round(runsec() - t9, 1)])  # 试了几条、过得去几条、几秒
             rk = collections.Counter()
             alive.sort(key=lambda v: v[1])
             od = []
@@ -353,13 +444,14 @@ def scan_room(a):
             for ld, o, c, i, cut, f, a in alive[: z.full]:
                 y = SR.ask(
                     dict(
-                        req(f + H[i + 1 :], ch, rows='last', death_cause=True), stop_on_death=not (tq and e < max(re_))
+                        req(f + tl(c, i, None, f), ch, rows='last', death_cause=True),
+                        stop_on_death=not (tq and e < max(re_)),
                     )
                 )
                 q = judge(y, end)
                 g = round((Fin - ge - (y.get('time') or 0)) / T) if q['ok'] else None
                 if g is not None and g >= 1:
-                    fr = H[:e] + f + H[i + 1 :]
+                    fr = H[:e] + f + tl(c, i, None, f)
                     y = S0.ask(dict(req(fr, ch, rows='last', death_cause=True), stop_on_death=not tol))
                     q2 = judge(y, end)
                     g2 = round((Fin - (y.get('time') or 0)) / T) if q2['ok'] else None
@@ -372,11 +464,19 @@ def scan_room(a):
                                 k=j,
                                 gain=g2,
                                 inputs=pack(fr),
-                                window=pack(f),
+                                window=pack(
+                                    f
+                                    + (
+                                        tl(c, i)[: max(0, ev['p'] - i - 1)]
+                                        if ev and 'exit' in c and ev.get('p')
+                                        else []
+                                    )
+                                ),
                                 a=e,
-                                tail=i,
+                                tail=ev['p'] - 1 if ev and 'exit' in c and ev.get('p') else i,
                                 tau=c.get('tau'),
                                 win=a,
+                                **({'接': c['接']} if '接' in c else {}),
                             ),
                             open(p, 'w'),
                         )
@@ -393,7 +493,7 @@ def scan_room(a):
                         dict(
                             lead=ld,
                             off=round(o, 3),
-                            kind='合并' if 'tau' in c else '出房',
+                            kind=('合并' if 'tau' in c else '出房') + ('，' + c['接'] if '接' in c else ''),
                             cause=q.get('cause'),
                             n=q.get('n'),
                             stop=q.get('stop'),
@@ -402,6 +502,8 @@ def scan_room(a):
                             fr=pack(f),
                         )
                     )
+                    if ev and 'exit' in c:
+                        continue  # 碰到剧情的走法不算局部省帧：后面还隔着一段剧情
                     if phase_dead(q.get('cause')) and lg[ld, 1] < 8 and lg[ld] < 2 and not (j == 0 and ch in FALSE0):
                         lg[ld, 1] += 1
                         if local_gain(st, ch, S0, H, H[:e] + f, i, end, tol, tmp):
@@ -409,6 +511,8 @@ def scan_room(a):
                             keep(ch, tag, j, name, ld, e, i, f, plan)
                             res['local'] = res.get('local', 0) + 1
                             print(f'局部 {ch} {j} {name} 早 {ld} 帧（只差时钟相位）', flush=True)
+            if ev:
+                ev['got'] = [(f, c['lead'], c['gap'] + 0.25 * c['oth']) for o, c, i, cut, f, a in L if 'exit' in c]
             res.update(
                 hits=hits,
                 died=died[:8],

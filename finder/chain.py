@@ -8,9 +8,11 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from clk import runsec
 from relay import *
-from scan import FP, FALSE0, SKIP
+from scan import FP, FALSE0, SKIP, JN, FASTX
+from joint import joins
 from local import *
 import ext, shutil
+from touch import touches, after, passed
 import random
 
 
@@ -19,6 +21,42 @@ def ft(z):
 
 
 class Chain(Relay):
+    def split(s):
+        """房间中间碰到剧情的，在那里再分一截：前一截到“碰到”为止（碰到就算出房），后一截从交还操作那一帧起。s.at：第几间 → 第一截排第几"""
+        R = s.mh
+        M = []
+        s.at = []
+        TT = [t for t in touches(s.ch, s.st, s.H, s.rh, R) if t['cond']] if s.z.cs else []
+        tm = lambda i: round(s.Tm[min(i, len(s.Tm) - 1)] / T)
+        for j in range(len(R) + 1):
+            s.at.append(len(M))
+            L = [t for t in TT if t['j'] == j]
+            for k, t in enumerate(L):
+                if t.get('auto') and k + 1 == len(L) and j < len(R) and R[j][2] is not None:
+                    M.append([t['i'], R[j][1], R[j][2], tm(t['i']), R[j][4], [11, 0] + t['cond'][2:], t])
+                    break
+                end = (
+                    t['end']
+                    if t['end'] is None or all(s.Tm[i] > s.Tm[i - 1] for i in (t['end'], t['end'] + 1) if i < len(s.Tm))
+                    else None
+                )  # 交还操作以后计时没马上走的，不往后接
+                if end is None and (k + 1 < len(L) or j < len(R)):
+                    break  # 接不上后面的，只有最后一处才分
+                M.append(
+                    [
+                        t['i'],
+                        t['to'],
+                        end,
+                        tm(t['i']),
+                        None if end is None else tm(end),
+                        [10, 0] if t['cond'][0] == 10 else t['cond'],
+                        t,
+                    ]
+                )  # 弹射的次数从这一截开头数起
+            if j < len(R) and not (M and len(M[-1]) > 5 and M[-1][2] == R[j][2]):
+                M.append(R[j])
+        s.mh = M
+
     def prep(s, j0):
         H, Tm, mh = s.H, s.Tm, s.mh
         e0 = mh[j0 - 1][2] + 1 if j0 else 0
@@ -48,9 +86,11 @@ class Chain(Relay):
             o.update(j0=j0, j1=j1, rooms=[])
         e0 = s.a
         for j in range(j0, min(j1, len(mh)) + 1):
-            if j and mh[j - 1][2] is None:
-                break
-            last = j >= len(mh) or mh[j][2] is None
+            if j and mh[j - 1][2] is None or getattr(s, 'onlypick', False) and not pick:
+                break  # onlypick：cut.py 用，早到的走光了就停，不再从底稿自己的进房状态接着搜
+            cd = mh[j][5] if j < len(mh) and len(mh[j]) > 5 else None
+            fin = j < len(mh) and mh[j][2] is None and bool(cd)
+            last = j >= len(mh) or mh[j][2] is None and not fin
             ih = mh[j][0] if j < len(mh) else min(len(H), len(Tm)) - 1
             e = mh[j - 1][2] + 1 if j else 0
             nm = s.name(j)
@@ -83,7 +123,7 @@ class Chain(Relay):
             Nn = N if ex else min(N - 1, z.long)
             idx = []
             q = max(0, e - 1)
-            if Nn < 6:
+            if Nn < (2 if cd else 6):
                 pick = []
                 continue
             tail = None  # 起头这间太长：从出房前两百多帧的地方起搜，照样搜到出房
@@ -111,8 +151,8 @@ class Chain(Relay):
                     q += 1
                 idx.append(q)
             F = s.F
-            hx = F[ih]
-            en = F[mh[j][2]] if ex else hx
+            hx = F[ih] if F[ih][1] is not None else F[ih - 1]
+            en = F[mh[j][2]] if ex and not cd else hx
             dx, dy = en[1] - hx[1], en[2] - hx[2]
             ax, sg = ('x', 1 if dx >= 0 else -1) if abs(dx) >= abs(dy) else ('y', 1 if dy > 0 else -1)
             J = dict(
@@ -174,9 +214,23 @@ class Chain(Relay):
             for q9 in (z.x or '').split(','):  # 另加的搜索参数
                 if q9:
                     J[q9.split('=')[0]] = float(q9.split('=')[1])
+            if (
+                j and len(mh[j - 1]) > 6 and mh[j - 1][5][0] in (10, 11) and not mh[j - 1][6].get('auto')
+            ):  # 刚被弹出来：人往弹射那儿的横坐标靠，这个数模拟器不给，从录下来的弹射位置拿
+                z9 = s.X['bb'].get(mh[j - 1][0] - 1) or s.X['bb'].get(mh[j - 1][0])
+                if z9:
+                    J['lax'] = z9[0]
+            if cd and ex:
+                J['evt'] = cd
+                if F[ih][1] is None:
+                    J['rows'].pop()  # 时间跳跃的那一帧人物已经不在了，不对这一帧
             if z.wave and j == j0 and ex:
                 J.update(mode=3, W=z.wave, gl=1, sec=z.sec * 4, slack=z.slack)
                 lv['wave'] = 1  # 整间铺开搜，不跟原稿的路线
+            if max(abs(float(F[i][3] or 0)) for i in idx) > FASTX:
+                lv['err'] = f'底稿横速超过 {FASTX:.0f}，跳过'
+                pick = []
+                continue
             roots = [dict(p=hp, lead=0, fr=H[e0 : tail or e], dig=None)] + pick
             with open(f'{s.tmp}/r.jsonl', 'w') as f:
                 [
@@ -190,6 +244,7 @@ class Chain(Relay):
                 ]
             if not tail:
                 J['roots'] = f'{s.tmp}/r.jsonl'
+            J['fastx'] = FASTX
             json.dump(J, open(f'{s.tmp}/j.json', 'w'))
             if os.environ.get('DUMPC'):  # 只导出任务（查问题用）
                 dj = os.environ['DUMPC']
@@ -246,6 +301,21 @@ class Chain(Relay):
                 pick = []
                 lv['t'] = round(runsec() - t1, 1)
                 continue
+            if fin:  # 碰到就算完：早碰到的直接放到结尾
+                E1 = sorted((c for c in gx if c['lead'] >= 1), key=lambda c: (-c['lead'], c['gap'] + 0.25 * c['oth']))
+                lv['hits'] = (
+                    s.tails(
+                        j,
+                        ih,
+                        [(roots[c['root']]['fr'] + expand(c['inputs']), c['lead'], c['gap']) for c in E1[:300]],
+                        lv,
+                    )
+                    if E1
+                    else 0
+                )
+                pick = []
+                lv['t'] = round(runsec() - t1, 1)
+                continue
             # 出房的：真模拟器放到下一间进房，留下真的
             U, bad = s.exits(
                 j, ih, [(c, roots[c['root']]['fr'] + expand(c['inputs'])) for c in (gx if ex else [])] + cy, lv
@@ -268,21 +338,36 @@ class Chain(Relay):
             s.S0.close()
         return o
 
+    def rest9(
+        s, j, i, c=None, f=None
+    ):  # 第 j 截出去以后照抄底稿到第 c 帧；出去是碰到剧情的，暂停之前那一两帧只留方向键
+        m = s.mh[j] if j < len(s.mh) else []
+        return after(s.H, m[6], c, f) if len(m) > 6 and i == m[0] else s.H[i + 1 : None if c is None else c + 1]
+
     def exits(s, j, ih, L, lv):
         """出房的走法放回真模拟器，接上原稿换房那几帧，留下进得了下一间、不比原稿晚的"""
         H, Tm, mh = s.H, s.Tm, s.mh
-        tr = H[ih + 1 : mh[j][2] + 1]
+        tr9 = {}
+        tr = lambda f: (
+            s.rest9(j, ih, mh[j][2], f)
+            if len(mh[j]) > 6 and mh[j][6].get('auto')
+            else tr9.setdefault(0, s.rest9(j, ih, mh[j][2]))
+        )
         U = []
         seen = set()
         bad = 0
         hd = state_at(s.S0, H, mh[j][2])
+        f9 = s.F[0][0]
+        n9 = sum(
+            v[1] in ('cutscene_end', 'time_jump') and s.a <= v[0] - f9 <= mh[j][2] for v in s.rh.get('events') or []
+        )
         L = sorted(L, key=lambda v: v[0]['root'])
         for i in range(0, len(L), NB):
             R = s.sw.ask(
                 {
                     'batch': [
                         dict(
-                            req(f + tr, s.ch, stop_on_death=True, rows='last'),
+                            req(f + tr(f), s.ch, stop_on_death=True, rows='last'),
                             player=True,
                             clock=True,
                             digest=True,
@@ -295,7 +380,18 @@ class Chain(Relay):
             for (c, f), x in zip(L[i : i + NB], R):
                 p = x.get('player')
                 ld = round((Tm[mh[j][2]] - s.base - x.get('time', 0)) / T) if p else -9
-                if not p or x.get('stop') != 'done' or x.get('transitioning') or x.get('room') != mh[j][1] or ld < 0:
+                if (
+                    not p
+                    or len(mh[j]) > 5
+                    and (
+                        not passed(dict(mh[j][6], ends=n9), x)
+                        or p.get('StateMachine.State') != hd['player'].get('StateMachine.State')
+                    )
+                    or x.get('stop') != 'done'
+                    or x.get('transitioning')
+                    or x.get('room') != mh[j][1]
+                    or ld < 0
+                ):
                     bad += 1
                     if len(lv.setdefault('badex', [])) < 6:
                         lv['badex'].append(
@@ -319,7 +415,7 @@ class Chain(Relay):
                     dict(
                         p=p,
                         lead=ld,
-                        fr=f + tr,
+                        fr=f + tr(f),
                         f0=f,
                         dig=x['digest'],
                         c=c,
@@ -370,48 +466,77 @@ class Chain(Relay):
         al = []
         seen = set()
         L.sort(key=lambda v: v[0][:200])
-        for a in range(0, len(L), 60):
-            part = [
-                (
-                    f,
-                    i,
-                    g,
-                    ld,
-                    next(
-                        (
-                            x
-                            for x in s.cuts
-                            if x > i + 3 and x < len(Tm) and (kind == '合并' or x > (s.mh[j][2] or 0) + 3)
+
+        def first(L, ok):  # 先放到再下一间进房。ok：哪几条过得去
+            for a in range(0, len(L), 60):
+                part = [
+                    (
+                        f,
+                        i,
+                        g,
+                        ld,
+                        next(
+                            (
+                                x
+                                for x in s.cuts
+                                if x > i + 3 and x < len(Tm) and (kind == '合并' or x > (s.mh[j][2] or 0) + 3)
+                            ),
+                            min(len(H), len(Tm)) - 1,
                         ),
-                        min(len(H), len(Tm)) - 1,
-                    ),
-                )
-                for f, i, g, ld in L[a : a + 60]
-            ]
-            R = s.sw.ask(
-                {
-                    'batch': [
-                        dict(req(f + H[i + 1 : c + 1], s.ch, stop_on_death=True, rows='last'), digest=True)
-                        for f, i, g, ld, c in part
-                    ]
-                }
-            )['results']
-            for (f, i, g, ld, c), x in zip(part, R):
-                l2 = round((Tm[c] - s.base - (x.get('time') or 0)) / T)
-                if (
-                    x.get('ok') is False
-                    or x.get('stop') in ('death', 'error')
-                    or any(v[1] == 'death' for v in x.get('events') or [])
-                    or l2 < 1
-                    or (x.get('stop') != 'done' and [x.get('stop'), x.get('detail')] != s.end)
-                    or (x.get('digest'), l2) in seen
-                ):
-                    continue
-                seen.add((x.get('digest'), l2))
-                al.append((l2, g, f, i))
-                k9 = next((k for k in range(len(s.mh)) if s.mh[k][2] is not None and s.mh[k][2] + 2 == c), None)
-                if k9 is not None and s.mh[k9][0] >= i:
-                    s.carry[k9].append((f + H[i + 1 : s.mh[k9][0] + 1], l2, g))
+                    )
+                    for f, i, g, ld in L[a : a + 60]
+                ]
+                R = s.sw.ask(
+                    {
+                        'batch': [
+                            dict(
+                                req(
+                                    f + s.rest9(j if kind == '出房' else 10**9, i, c, f),
+                                    s.ch,
+                                    stop_on_death=True,
+                                    rows='last',
+                                ),
+                                digest=True,
+                            )
+                            for f, i, g, ld, c in part
+                        ]
+                    }
+                )['results']
+                for (f, i, g, ld, c), x in zip(part, R):
+                    l2 = round((Tm[c] - s.base - (x.get('time') or 0)) / T)
+                    if (
+                        x.get('ok') is False
+                        or x.get('stop') in ('death', 'error')
+                        or any(v[1] == 'death' for v in x.get('events') or [])
+                        or l2 < 1
+                        or (x.get('stop') != 'done' and [x.get('stop'), x.get('detail')] != s.end)
+                    ):
+                        continue
+                    ok.add(id(f))
+                    if (x.get('digest'), l2) in seen:
+                        continue
+                    seen.add((x.get('digest'), l2))
+                    al.append((l2, g, f, i))
+                    k9 = next((k for k in range(len(s.mh)) if s.mh[k][2] is not None and s.mh[k][2] + 2 == c), None)
+                    if k9 is not None and s.mh[k9][0] >= i:
+                        s.carry[k9].append((f + s.rest9(j if kind == '出房' else 10**9, i, s.mh[k9][0], f), l2, g))
+
+        ok = set()
+        first(L, ok)
+        n9 = len(al)
+        L2 = []
+        if kind == '合并' or not (
+            j < len(s.mh) and len(s.mh[j]) > 5
+        ):  # 直接接回去不行、接口上按键又对不上的，换几种接法再试（joint.py）
+            for f, i, g, ld in sorted((v for v in L if id(v[0]) not in ok), key=lambda v: v[2]):
+                if len(L2) >= JN:
+                    break
+                L2 += [(f2, i2, g, ld) for nm, f2, i2 in joins(f, H, i) if i2 + 3 < len(Tm)]
+        if L2:
+            t9 = runsec()
+            L2.sort(key=lambda v: v[0][:200])
+            first(L2, ok)
+            lv[f'{kind}换接法'] = [len(L2), len(al) - n9, round(runsec() - t9, 1)]
         lv[f'{kind}测'] = len(L)
         lv[f'{kind}活'] = len(al)
         al.sort(key=lambda v: v[1])
@@ -419,15 +544,18 @@ class Chain(Relay):
         n = 0
         lg = collections.Counter()
         for l2, g, f, i in al[:60]:
-            y = s.sw.ask(dict(req(f + H[i + 1 :], s.ch, rows='last', death_cause=True), stop_on_death=not s.tq))
+            t9 = s.rest9(j if kind == '出房' else 10**9, i, None, f)
+            y = s.sw.ask(dict(req(f + t9, s.ch, rows='last', death_cause=True), stop_on_death=not s.tq))
             q = judge(y, s.end)
             gg = round((s.Fin - s.base - (y.get('time') or 0)) / T) if q['ok'] else None
             if gg is not None and gg >= 1:
-                fr = H[: s.a] + f + H[i + 1 :]
+                fr = H[: s.a] + f + t9
                 y = s.S0.ask(dict(req(fr, s.ch, rows='last', death_cause=True), stop_on_death=not s.tol))
                 q2 = judge(y, s.end)
                 g2 = round((s.Fin - (y.get('time') or 0)) / T) if q2['ok'] else None
                 if g2 and g2 >= 1 and not (s.a == 0 and s.ch in FALSE0):
+                    m9 = s.mh[j] if kind == '出房' and j < len(s.mh) else []
+                    p9 = m9[6]['p'] if len(m9) > 6 and i == m9[0] and m9[6].get('p') else i + 1
                     p = f"{PO}/hits/{s.z.tag or s.ch}_chain_{s.o['j0']}{ft(s.z)}_{j}_{s.name(j)}_{g2}_{hashlib.sha1(chr(10).join(fr).encode()).hexdigest()[:8]}.json"
                     json.dump(
                         dict(
@@ -436,9 +564,9 @@ class Chain(Relay):
                             k=j,
                             gain=g2,
                             inputs=pack(fr),
-                            window=pack(f),
+                            window=pack(f + t9[: p9 - i - 1]),
                             a=s.a,
-                            tail=i,
+                            tail=p9 - 1,
                             kind=kind,
                         ),
                         open(p, 'w'),
@@ -455,7 +583,11 @@ class Chain(Relay):
             else:
                 died.append(dict(lead=l2, off=round(g, 3), cause=q.get('cause'), n=q.get('n'), i=i, fr=pack(f)))
                 if (
-                    phase_dead(q.get('cause')) and lg[l2, 1] < 8 and lg[l2] < 2 and not (s.a == 0 and s.ch in FALSE0)
+                    phase_dead(q.get('cause'))
+                    and not (kind == '出房' and j < len(s.mh) and len(s.mh[j]) > 5)
+                    and lg[l2, 1] < 8
+                    and lg[l2] < 2
+                    and not (s.a == 0 and s.ch in FALSE0)
                 ):  # 只是相位不对？
                     lg[l2, 1] += 1
                     if local_gain(s.st, s.ch, s.S0, H, H[: s.a] + f, i, s.end, s.tol, s.tmp):
@@ -473,8 +605,18 @@ def wchain(a):
     t0 = runsec()
     try:
         with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
-            r = Chain(ch, st, H, max(0, min(seg[0], 10**6)), tol, plan, z, tmp)
+            r = Chain(ch, st, H, 0, tol, plan, z, tmp)
+            r.split()
+            seg = (
+                (r.at[min(seg[0], len(r.at) - 1)], r.at[seg[1] + 1] - 1 if seg[1] + 1 < len(r.at) else len(r.mh))
+                if not z.frm
+                else (
+                    r.at[seg[0] + 1] - 1 if seg[0] + 1 < len(r.at) else len(r.mh),
+                    r.at[seg[1] + 1] - 1 if seg[1] + 1 < len(r.at) else len(r.mh),
+                )
+            )
             o = r.go(*seg)
+            (o.update(split=1) if any(len(m) > 5 for m in r.mh[seg[0] : seg[1] + 1]) else 0)  # split：间号是分截以后的
     except Exception as x:
         import traceback
 
@@ -534,6 +676,7 @@ def main():
     p.add_argument('--slack', type=int, default=12)
     p.add_argument('--tail', type=int, default=1)
     p.add_argument('--x')
+    p.add_argument('--cs', type=int, default=1)
     p.add_argument(
         '--frm', type=int, default=0
     )  # 起头那间从出房前这么多帧起搜（0：从进房起，太长的从出房前 long 帧起）。--long：多长的房间还整间搜到出房
@@ -544,7 +687,7 @@ def main():
     plan = os.path.abspath(z.plan) if z.plan else f'{DATA}/{z.ch}.json'
     H = expand(json.load(open(plan))['inputs'])
     tol = z.ch in TOL
-    os.makedirs(f'{PO}/chain', exist_ok=True)
+    [os.makedirs(f'{PO}/{d}', exist_ok=True) for d in ('chain', 'hits', 'local')]
     S = [tuple(int(v) for v in (x.split('-') if '-' in x else (x, x))) for x in z.segs.split(',')]
     with ProcessPoolExecutor(int(os.environ.get('JOB_THREADS', 1))) as ex:
         g9 = 0
